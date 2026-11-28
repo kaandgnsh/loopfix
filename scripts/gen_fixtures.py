@@ -409,11 +409,11 @@ def main():
         fn(t)
         full = os.path.join(OUT, path)
         os.makedirs(os.path.dirname(full), exist_ok=True)
-        with open(full, "w") as f:
+        with open(full, "w", encoding="utf-8", newline="\n") as f:
             f.write(HEADER)
             f.write("\n".join(t.lines) + "\n")
         labels["fixtures"].append({"file": path, "label": label, "expected": expected, "adapter": "claude-code", "description": desc})
-    with open(os.path.join(OUT, "labels.json"), "w") as f:
+    with open(os.path.join(OUT, "labels.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump(labels, f, indent=2)
         f.write("\n")
     print(f"wrote {len(FIXTURES)} fixtures to {OUT}/")

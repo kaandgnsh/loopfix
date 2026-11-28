@@ -1,0 +1,2 @@
+# Fixtures and scripts must keep LF on every OS (CI regenerates fixtures and diffs them)
+* text=auto eol=lf
