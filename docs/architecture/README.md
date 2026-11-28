@@ -7,7 +7,7 @@ crates/
     text.rs                canonicalization, fingerprints, error classes, redaction, shell analysis
     adapters.rs            claude-code + generic adapters (normalize / render), capability matrix
     state.rs               bounded SessionState, findings, interventions, breakers, progress ledger
-    detect.rs              detectors A–N (pure functions over state + newest event)
+    detect.rs              detectors A–S (pure functions over state + newest event)
     engine.rs              ingest → epochs/progress → detect → policy/breaker → actions
     policy.rs              profiles, config precedence, action vocabulary
     recovery.rs            diagnostic suggestions per error class
@@ -15,6 +15,7 @@ crates/
     store.rs               local persistence (lock, atomic write, rotation, purge)
     install.rs             Claude Code settings.json merge/unmerge
     replay.rs              offline replay + benchmark harness
+    transcript.rs          Claude Code transcripts → hook payloads (for `audit`)
   loopfix-cli/             `loopfix` binary (hook entry point + commands)
 adapters/claude-code/      plugin packaging (experimental)
 fixtures/                  SYNTHETIC labeled traces + labels.json

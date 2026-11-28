@@ -1,4 +1,4 @@
-//! Deterministic loop detectors (A–N). Each detector inspects the bounded
+//! Deterministic loop detectors (A–S). Each detector inspects the bounded
 //! window plus the newest event and returns at most one candidate finding.
 //! All work is O(window) per event.
 

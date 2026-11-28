@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0 — 2026-11-28
+
+- Five new detectors: O edit_thrashing, P stop_loop, Q compaction_loop, R stale_polling,
+  S failure_streak (19 in total). Shell writes (`>`, `>>`, `tee`, `sed -i`, `perl -i`) are
+  file mutations of their target, so edits that bypass the edit tools are seen.
+- `loopfix audit`: run every detector over past Claude Code transcripts without a hook;
+  `--verbose`, `--json`, `--fail-on` (CI gate).
+- `loopfix statusline`: one-line loop indicator for the Claude Code status line.
+- Real-session calibration (~85 sessions) removed four false-positive sources: bare exit
+  codes and permission-system refusals (new error class `tool_denied`) are scoped to their
+  operation; task lists written item by item are one planning act.
+- Hook latency ~32 ms → ~15 ms p50; ~100 ms → ~15 ms on large mixed sessions (state
+  written once instead of per JSON token; ASCII byte regexes; error classes as one set).
+- README: comparison with other loop detectors.
+
 ## 0.1.1 — 2026-11-28
 
 - Turkish repetition requests are recognized ("tekrar dene", "5 kez çalıştır",

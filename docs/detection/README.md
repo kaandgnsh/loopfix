@@ -20,6 +20,11 @@ Thresholds are per profile (`loopfix profile <name>`); balanced values are shown
 | L | resource_exhaustion | ≥ 80 calls since last progress signal (stronger at 1.5×) | 2 | tested |
 | M | oscillating_edits | ≥ 2 reversals of a file to an earlier version (edit inverse or prior write content) | 3 | tested |
 | N | premature_completion | `Stop` while the most recent verification command in this turn failed | advisory at Stop | tested |
+| O | edit_thrashing | ≥ 5 successful changes to one file since the last observed progress (edit tools *and* shell writes: `>`, `>>`, `tee`, `sed -i`, `perl -i`), with ≥ 2 failed check runs in between of which at least one failure recurs (every run failing differently is TDD progress) | 3 | tested |
+| P | stop_loop | ≥ 3 consecutive `Stop`s with no tool use or user input between them (a Stop hook or goal keeps re-prompting). Advised to the user once, never blocked | advisory at Stop | tested |
+| Q | compaction_loop | ≥ 3 context compactions since the last observed progress, with a check failing after the first of them | 2 | tested |
+| R | stale_polling | ≥ 20 consecutive identical results of the same polling command since the last progress signal (a few identical polls stay silent) | 2 | tested |
+| S | failure_streak | ≥ 8 consecutive failed tool calls across ≥ 2 different operations | 2 | tested |
 
 ## Canonicalization
 
@@ -53,7 +58,9 @@ calibrated probability**. Level: < 0.5 → 0, < `nudge_confidence` → 1,
 ## False-positive safeguards
 
 Workspace epochs; new user prompt resets repetition; explicit repeat requests
-cover the requested number of attempts per operation (10 if no count is stated); polling patterns and spaced-out identical successes are ignored;
+cover the requested number of attempts per operation (10 if no count is stated);
+errors with no content (a bare `Exit code 1`) and permission-system refusals are scoped
+to their own operation, so they never count as a shared root error; polling patterns and spaced-out identical successes are ignored;
 monitoring tools (`BashOutput`, `TaskOutput`, `Monitor`…) are exempt; reads after
 compaction are not counted; configurable regex/tool exemptions; per-finding and
 per-session intervention budgets.

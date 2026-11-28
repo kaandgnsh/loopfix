@@ -15,7 +15,7 @@ the agent or user on a legitimate trace), first detection event and ingest laten
 
 ## Data
 
-28 **synthetic** traces (`scripts/gen_fixtures.py`), each marked with a header
+35 **synthetic** traces (`scripts/gen_fixtures.py`), each marked with a header
 comment. They are not recordings of real agents. They exercise the documented
 payload format, including duplicates, reordering, malformed and huge payloads.
 
@@ -23,10 +23,10 @@ payload format, including duplicates, reordering, malformed and huge payloads.
 
 | Profile | Precision | Recall | Loops | Legit flagged | Unnecessary |
 |---|---|---|---|---|---|
-| observe | 1.000 | 1.000 | 15/15 | 0/13 | 0 |
-| conservative | 1.000 | 0.556 | 9/15 | 0/13 | 0 |
-| balanced | 1.000 | 1.000 | 15/15 | 0/13 | 0 |
-| aggressive | 1.000 | 1.000 | 15/15 | 0/13 | 0 |
+| observe | 1.000 | 1.000 | 20/20 | 0/15 | 0 |
+| conservative | 1.000 | 0.478 | 10/20 | 0/15 | 0 |
+| balanced | 1.000 | 1.000 | 20/20 | 0/15 | 0 |
+| aggressive | 1.000 | 1.000 | 20/20 | 0/15 | 0 |
 
 Calibration history: the aggressive `error_fix_error_min=2` flagged the legitimate
 `same_error_while_fixing` trace and was raised to 3. Detector A initially flagged
