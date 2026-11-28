@@ -2,6 +2,7 @@
 //! signatures and classes, secret redaction and shell command analysis.
 
 use crate::event::ShellKind;
+use regex::bytes::Regex as BRegex;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
@@ -35,29 +36,49 @@ fn re(p: &str) -> Regex {
     Regex::new(p).expect("static regex")
 }
 
-static VOLATILE: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+/// Case-insensitive and class-heavy patterns are compiled as byte regexes without Unicode
+/// (ASCII `\w`, `\b`, case folding). Unicode case-folding tables made the first event of
+/// every hook process cost ~20 ms; this keeps it near 1 ms. Non-ASCII literals (Turkish
+/// words) still match as their UTF-8 bytes.
+fn bre(p: &str) -> BRegex {
+    regex::bytes::RegexBuilder::new(p)
+        .unicode(false)
+        .build()
+        .expect("static regex")
+}
+
+/// `replace_all` for byte regexes on text. Patterns only match whole ASCII tokens, so the
+/// result stays valid UTF-8; `from_utf8_lossy` is a guard, not an expected path.
+fn breplace(s: String, r: &BRegex, rep: &str) -> String {
+    if !r.is_match(s.as_bytes()) {
+        return s;
+    }
+    String::from_utf8_lossy(&r.replace_all(s.as_bytes(), rep.as_bytes())).into_owned()
+}
+
+static VOLATILE: LazyLock<Vec<(BRegex, &'static str)>> = LazyLock::new(|| {
     vec![
         (
-            re(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?"),
+            bre(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?"),
             "<ts>",
         ),
-        (re(r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b"), "<time>"),
+        (bre(r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b"), "<time>"),
         (
-            re(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"),
+            bre(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"),
             "<uuid>",
         ),
-        (re(r"(?i)\b0x[0-9a-f]+\b"), "<hex>"),
-        (re(r"(?i)\b[0-9a-f]{12,}\b"), "<hex>"),
+        (bre(r"(?i)\b0x[0-9a-f]+\b"), "<hex>"),
+        (bre(r"(?i)\b[0-9a-f]{12,}\b"), "<hex>"),
         (
-            re(r#"(?:/private)?/(?:tmp|var/folders|var/tmp)/[^\s:'"()]+"#),
+            bre(r#"(?:/private)?/(?:tmp|var/folders|var/tmp)/[^\s:'"()]+"#),
             "<tmp>",
         ),
         (
-            re(r"(?i)\b\d+(?:\.\d+)?\s?(?:ms|µs|us|ns|s|secs?|seconds?)\b"),
+            bre(r"(?i)\b\d+(?:\.\d+)?\s?(?:ms|µs|us|ns|s|secs?|seconds?)\b"),
             "<dur>",
         ),
-        (re(r"(?i)\bpid[ =:]?\d+\b"), "pid <n>"),
-        (re(r"[ \t]+"), " "),
+        (bre(r"(?i)\bpid[ =:]?\d+\b"), "pid <n>"),
+        (bre(r"[ \t]+"), " "),
     ]
 });
 
@@ -66,15 +87,13 @@ static VOLATILE: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
 pub fn normalize_volatile(s: &str) -> String {
     let mut out = cap(s, MAX_TEXT).to_string();
     for (r, rep) in VOLATILE.iter() {
-        if r.is_match(&out) {
-            out = r.replace_all(&out, *rep).into_owned();
-        }
+        out = breplace(out, r, rep);
     }
     out
 }
 
-static ERRLINE: LazyLock<Regex> = LazyLock::new(|| {
-    re(
+static ERRLINE: LazyLock<BRegex> = LazyLock::new(|| {
+    bre(
         r"(?i)(error|exception|failed|failure|fatal|panicked|cannot|can't|could not|not found|denied|refused|traceback|undefined|unresolved|assert|expected|\bFAIL\b|E\d{4})",
     )
 });
@@ -96,7 +115,7 @@ pub fn error_signature(err: &str) -> String {
     let key: Vec<&str> = lines
         .iter()
         .copied()
-        .filter(|l| ERRLINE.is_match(l))
+        .filter(|l| ERRLINE.is_match(l.as_bytes()))
         .take(12)
         .collect();
     if key.is_empty() {
@@ -114,138 +133,118 @@ pub fn output_fingerprint(out: &str) -> String {
     hash(&["out", &normalize_volatile(out)])
 }
 
-static ERROR_CLASSES: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
-    vec![
-        (
-            "edit_mismatch",
-            re(
-                r"(?i)string to replace not found|old_string|file has not been read yet|has been modified since|found \d+ matches of the string",
-            ),
-        ),
-        (
-            // The agent's own permission system refused the tool call (not an OS error).
-            "tool_denied",
-            re(
-                r"(?i)requires approval|was denied by|doesn't want to proceed|tool use was rejected|permission for this action was denied|auto mode classifier|permission to use \S+ (?:has been|was) denied",
-            ),
-        ),
-        (
-            "permission_denied",
-            re(
-                r"(?i)permission denied|EACCES|EPERM|operation not permitted|access denied|not allowed",
-            ),
-        ),
-        (
-            "command_not_found",
-            re(
-                r"(?i)command not found|is not recognized as an internal|executable file not found|spawn \S+ ENOENT",
-            ),
-        ),
-        (
-            "module_not_found",
-            re(
-                r"(?i)ModuleNotFoundError|No module named|Cannot find module|module not found|unresolved import|can't find crate|could not find crate|cannot find package|ImportError",
-            ),
-        ),
-        (
-            "dependency_conflict",
-            re(
-                r"(?i)ERESOLVE|dependency conflict|version solving failed|could not satisfy|conflicting dependencies|ResolutionImpossible",
-            ),
-        ),
-        (
-            "network",
-            re(
-                r"(?i)ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|connection refused|could not resolve host|network is unreachable|getaddrinfo|certificate verify failed|\b50[234]\b.*(gateway|unavailable)",
-            ),
-        ),
-        ("timeout", re(r"(?i)timed out|timeout|deadline exceeded")),
-        (
-            "out_of_memory",
-            re(r"(?i)out of memory|heap out of memory|MemoryError|\bOOM\b|signal: 9|Killed\b"),
-        ),
-        (
-            "syntax_error",
-            re(
-                r"(?i)SyntaxError|syntax error|unexpected token|parse error|ParseError|IndentationError",
-            ),
-        ),
-        (
-            "type_error",
-            re(
-                r"(?i)TypeError|mismatched types|error\[E0308\]|is not assignable to type|\bTS2\d{3}\b",
-            ),
-        ),
-        (
-            "compile_error",
-            re(
-                r"(?i)error\[E\d{4}\]|could not compile|compilation failed|build failed|cannot find symbol|error TS\d+|undefined reference",
-            ),
-        ),
-        (
-            "test_failure",
-            re(
-                r"(?i)\bFAILED\b|\bFAIL\b|AssertionError|assertion failed|assert_eq|tests? failed|test result: FAILED|\d+ failed|expected .* (got|received|but was)",
-            ),
-        ),
-        (
-            "file_not_found",
-            re(
-                r"(?i)No such file or directory|ENOENT|FileNotFoundError|does not exist|cannot find the (file|path)",
-            ),
-        ),
-    ]
+/// Error classes in priority order: the first matching class wins.
+const ERROR_PATTERNS: &[(&str, &str)] = &[
+    (
+        "edit_mismatch",
+        r"(?i)string to replace not found|old_string|file has not been read yet|has been modified since|found \d+ matches of the string",
+    ),
+    // The agent's own permission system refused the tool call (not an OS error).
+    (
+        "tool_denied",
+        r"(?i)requires approval|was denied by|doesn't want to proceed|tool use was rejected|permission for this action was denied|auto mode classifier|permission to use \S+ (?:has been|was) denied",
+    ),
+    (
+        "permission_denied",
+        r"(?i)permission denied|EACCES|EPERM|operation not permitted|access denied|not allowed",
+    ),
+    (
+        "command_not_found",
+        r"(?i)command not found|is not recognized as an internal|executable file not found|spawn \S+ ENOENT",
+    ),
+    (
+        "module_not_found",
+        r"(?i)ModuleNotFoundError|No module named|Cannot find module|module not found|unresolved import|can't find crate|could not find crate|cannot find package|ImportError",
+    ),
+    (
+        "dependency_conflict",
+        r"(?i)ERESOLVE|dependency conflict|version solving failed|could not satisfy|conflicting dependencies|ResolutionImpossible",
+    ),
+    (
+        "network",
+        r"(?i)ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|connection refused|could not resolve host|network is unreachable|getaddrinfo|certificate verify failed|\b50[234]\b.*(gateway|unavailable)",
+    ),
+    ("timeout", r"(?i)timed out|timeout|deadline exceeded"),
+    (
+        "out_of_memory",
+        r"(?i)out of memory|heap out of memory|MemoryError|\bOOM\b|signal: 9|Killed\b",
+    ),
+    (
+        "syntax_error",
+        r"(?i)SyntaxError|syntax error|unexpected token|parse error|ParseError|IndentationError",
+    ),
+    (
+        "type_error",
+        r"(?i)TypeError|mismatched types|error\[E0308\]|is not assignable to type|\bTS2\d{3}\b",
+    ),
+    (
+        "compile_error",
+        r"(?i)error\[E\d{4}\]|could not compile|compilation failed|build failed|cannot find symbol|error TS\d+|undefined reference",
+    ),
+    (
+        "test_failure",
+        r"(?i)\bFAILED\b|\bFAIL\b|AssertionError|assertion failed|assert_eq|tests? failed|test result: FAILED|\d+ failed|expected .* (got|received|but was)",
+    ),
+    (
+        "file_not_found",
+        r"(?i)No such file or directory|ENOENT|FileNotFoundError|does not exist|cannot find the (file|path)",
+    ),
+];
+
+/// All error classes compiled as one set: one automaton instead of one per class.
+static ERROR_SET: LazyLock<regex::bytes::RegexSet> = LazyLock::new(|| {
+    regex::bytes::RegexSetBuilder::new(ERROR_PATTERNS.iter().map(|(_, p)| *p))
+        .unicode(false)
+        .build()
+        .expect("static regex")
 });
 
 pub fn classify_error(err: &str) -> &'static str {
     let s = cap(err, MAX_TEXT);
-    for (name, r) in ERROR_CLASSES.iter() {
-        if r.is_match(s) {
-            return name;
-        }
-    }
-    "unknown"
+    ERROR_SET
+        .matches(s.as_bytes())
+        .iter()
+        .next()
+        .map_or("unknown", |i| ERROR_PATTERNS[i].0)
 }
 
-static REDACTIONS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+static REDACTIONS: LazyLock<Vec<(BRegex, &'static str)>> = LazyLock::new(|| {
     vec![
         (
-            re(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)"),
+            bre(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)"),
             "[REDACTED_PRIVATE_KEY]",
         ),
         (
-            re(r"(?i)(authorization:\s*(?:bearer|basic|token)\s+)\S+"),
+            bre(r"(?i)(authorization:\s*(?:bearer|basic|token)\s+)\S+"),
             "${1}[REDACTED]",
         ),
         (
-            re(
+            bre(
                 r"(?i)\b((?:[a-z0-9_]*_)?(?:api_?key|apikey|token|secret|password|passwd|pwd|access_?key|private_?key|client_?secret|auth))(\s*[=:]\s*)(\x22[^\x22]*\x22|'[^']*'|\S+)",
             ),
             "${1}${2}[REDACTED]",
         ),
         (
-            re(r"(?i)(--?[a-z0-9-]*(?:token|key|secret|password|passwd)[a-z0-9-]*)(\s+|=)(\S+)"),
+            bre(r"(?i)(--?[a-z0-9-]*(?:token|key|secret|password|passwd)[a-z0-9-]*)(\s+|=)(\S+)"),
             "${1}${2}[REDACTED]",
         ),
-        (re(r"\bsk-[A-Za-z0-9_\-]{16,}"), "[REDACTED]"),
-        (re(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), "[REDACTED]"),
-        (re(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "[REDACTED]"),
-        (re(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
-        (re(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"), "[REDACTED]"),
+        (bre(r"\bsk-[A-Za-z0-9_\-]{16,}"), "[REDACTED]"),
+        (bre(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), "[REDACTED]"),
+        (bre(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "[REDACTED]"),
+        (bre(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
+        (bre(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"), "[REDACTED]"),
         (
-            re(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+            bre(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
             "[REDACTED_JWT]",
         ),
-        (re(r"(://)[^/\s:@]+:[^/\s@]+@"), "${1}[REDACTED]@"),
+        (bre(r"(://)[^/\s:@]+:[^/\s@]+@"), "${1}[REDACTED]@"),
     ]
 });
 
 pub fn redact(s: &str) -> String {
     let mut out = cap(s, MAX_TEXT).to_string();
     for (r, rep) in REDACTIONS.iter() {
-        if r.is_match(&out) {
-            out = r.replace_all(&out, *rep).into_owned();
-        }
+        out = breplace(out, r, rep);
     }
     out
 }
@@ -261,24 +260,28 @@ pub fn preview(s: &str, max: usize) -> String {
     }
 }
 
-static REPEAT_REQUEST: LazyLock<Regex> = LazyLock::new(|| {
-    re(
+static REPEAT_REQUEST: LazyLock<BRegex> = LazyLock::new(|| {
+    bre(
         r"(?i)\b(again|repeat(edly)?|retry|re-?run|\d+\s*(x|times)|several times|multiple times|flaky|flakiness|until it (passes|works|succeeds)|keep (trying|running|polling)|poll|monitor|watch|tekrar\w*|yeniden (dene|çalıştır|başlat)\w*|\d+\s*(kez|kere|defa)|birkaç (kez|kere|defa)|defalarca|(geçene|çalışana|olana|düzelene) kadar|izle\w*|takip et\w*)\b",
     )
 });
 
 /// Whether a user prompt explicitly asks for repetition (used only as a boolean).
 pub fn requests_repetition(prompt: &str) -> bool {
-    REPEAT_REQUEST.is_match(cap(prompt, 8 * 1024))
+    REPEAT_REQUEST.is_match(cap(prompt, 8 * 1024).as_bytes())
 }
 
-static REPEAT_COUNT: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)\b(\d{1,3})\s*(?:x|times|kez|kere|defa)\b"));
+static REPEAT_COUNT: LazyLock<BRegex> =
+    LazyLock::new(|| bre(r"(?i)\b(\d{1,3})\s*(?:x|times|kez|kere|defa)\b"));
 
 /// Number of repetitions the user asked for ("run it 5 times", "3x"), if stated. Clamped to 1..=50.
 pub fn requested_repetitions(prompt: &str) -> Option<u32> {
-    let c = REPEAT_COUNT.captures(cap(prompt, 8 * 1024))?;
-    c[1].parse::<u32>().ok().map(|n| n.clamp(1, 50))
+    let c = REPEAT_COUNT.captures(cap(prompt, 8 * 1024).as_bytes())?;
+    std::str::from_utf8(&c[1])
+        .ok()?
+        .parse::<u32>()
+        .ok()
+        .map(|n| n.clamp(1, 50))
 }
 
 // ---------------------------------------------------------------- shell
@@ -332,8 +335,8 @@ const NOISE_RUNNERS: &[&str] = &[
     "pytest", "cargo", "go", "jest", "vitest", "npm", "pnpm", "yarn", "bun", "tsc", "mypy", "ruff",
 ];
 
-static MUTATE: LazyLock<Regex> = LazyLock::new(|| {
-    re(
+static MUTATE: LazyLock<BRegex> = LazyLock::new(|| {
+    bre(
         r"^(?:sudo\s+)?(?:rm|mv|cp|mkdir|rmdir|touch|chmod|chown|ln|patch|truncate|dd|tee|install|unzip|ln)\b|^sed\s+(?:-[a-zA-Z]*i|--in-place)|^perl\s+-[a-zA-Z]*i|^tar\s+-?[a-zA-Z]*x|^git\s+(?:checkout|switch|reset|restore|commit|apply|am|stash|pull|merge|rebase|cherry-pick|revert|clean|add|rm|mv|clone|fetch|init)\b|^(?:npm|pnpm|yarn|bun)\s+(?:i|install|add|remove|uninstall|ci|update|upgrade|link)\b|^(?:pip3?|uv\s+pip|python\s+-m\s+pip)\s+(?:install|uninstall)\b|^uv\s+(?:add|sync|remove|venv)\b|^python\s+-m\s+venv\b|^poetry\s+(?:add|install|update|remove)\b|^cargo\s+(?:add|remove|update|install|fmt|fix|clean)\b|^go\s+(?:get|mod)\b|^(?:apt|apt-get|brew|dnf|yum|apk|pacman)\b|^(?:export|unset|source|\.)\s|^docker\s+(?:build|run|rm|compose|pull)\b|^make\s+(?:clean|install)\b|^(?:prettier|black|gofmt|rustfmt|isort)\b|^ruff\s+format\b|\s--fix\b|^find\b.*\s(?:-delete|-exec\s+rm)\b",
     )
 });
@@ -408,7 +411,7 @@ fn strip_noise_flags(cmd: &str) -> String {
 }
 
 fn classify_segment(seg: &str) -> ShellKind {
-    if MUTATE.is_match(seg) {
+    if MUTATE.is_match(seg.as_bytes()) {
         ShellKind::Mutate
     } else if VERIFY.is_match(seg) {
         ShellKind::Verify
@@ -601,6 +604,42 @@ mod tests {
         assert_ne!(
             analyze_shell("pytest -x").semantic,
             analyze_shell("pytest").semantic
+        );
+    }
+}
+
+#[cfg(test)]
+mod compile_cost {
+    use super::*;
+    use std::time::Instant;
+    #[test]
+    #[ignore]
+    fn print_static_regex_compile_cost() {
+        macro_rules! t {
+            ($($n:ident),*) => {$(
+                let s = Instant::now(); LazyLock::force(&$n); eprintln!("{:<16} {:?}", stringify!($n), s.elapsed());
+            )*};
+        }
+        t!(
+            VOLATILE,
+            ERRLINE,
+            EXIT_LINE,
+            ERROR_SET,
+            REDACTIONS,
+            REPEAT_REQUEST,
+            REPEAT_COUNT,
+            CD_PREFIX,
+            DISPLAY_PIPE,
+            STDERR_MERGE,
+            RUNNER_ALIASES,
+            MUTATE,
+            VERIFY,
+            READ,
+            POLLING,
+            REDIRECT,
+            SEGMENT_SPLIT,
+            TEE,
+            IN_PLACE
         );
     }
 }

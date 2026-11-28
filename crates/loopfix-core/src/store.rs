@@ -151,10 +151,12 @@ impl Store {
     fn save_unlocked(&self, dir: &Path, st: &SessionState) -> io::Result<()> {
         let tmp = dir.join(format!("state.json.tmp-{}", std::process::id()));
         {
+            // Serialize in memory and write once: a raw File writer issues one syscall per JSON
+            // token (~47k writes for a full window, most of the hook's latency).
+            let bytes = serde_json::to_vec(st).map_err(io::Error::other)?;
             let mut f = File::create(&tmp)?;
             restrict(&tmp, 0o600);
-            serde_json::to_writer(&mut f, st).map_err(io::Error::other)?;
-            f.flush()?;
+            f.write_all(&bytes)?;
         }
         fs::rename(&tmp, dir.join("state.json"))
     }
