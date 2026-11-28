@@ -256,7 +256,7 @@ pub fn preview(s: &str, max: usize) -> String {
 
 static REPEAT_REQUEST: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"(?i)\b(again|repeat(edly)?|retry|re-?run|\d+\s*(x|times)|several times|multiple times|flaky|flakiness|until it (passes|works|succeeds)|keep (trying|running|polling)|poll|monitor|watch)\b",
+        r"(?i)\b(again|repeat(edly)?|retry|re-?run|\d+\s*(x|times)|several times|multiple times|flaky|flakiness|until it (passes|works|succeeds)|keep (trying|running|polling)|poll|monitor|watch|tekrar\w*|yeniden (dene|çalıştır|başlat)\w*|\d+\s*(kez|kere|defa)|birkaç (kez|kere|defa)|defalarca|(geçene|çalışana|olana|düzelene) kadar|izle\w*|takip et\w*)\b",
     )
 });
 
@@ -265,7 +265,8 @@ pub fn requests_repetition(prompt: &str) -> bool {
     REPEAT_REQUEST.is_match(cap(prompt, 8 * 1024))
 }
 
-static REPEAT_COUNT: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\b(\d{1,3})\s*(?:x|times)\b"));
+static REPEAT_COUNT: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)\b(\d{1,3})\s*(?:x|times|kez|kere|defa)\b"));
 
 /// Number of repetitions the user asked for ("run it 5 times", "3x"), if stated. Clamped to 1..=50.
 pub fn requested_repetitions(prompt: &str) -> Option<u32> {
@@ -435,6 +436,11 @@ mod tests {
         assert_eq!(requested_repetitions("run it 900 times"), Some(50));
         assert_eq!(requested_repetitions("fix the build and retry"), None);
         assert!(requests_repetition("fix the build and retry"));
+        assert_eq!(requested_repetitions("testi 5 kez çalıştır"), Some(5));
+        assert_eq!(requested_repetitions("3 defa dene"), Some(3));
+        assert!(requests_repetition("derlemeyi düzelt, tekrar dene"));
+        assert!(requests_repetition("testler geçene kadar çalıştır"));
+        assert!(!requests_repetition("README dosyasını güncelle"));
     }
 
     #[test]

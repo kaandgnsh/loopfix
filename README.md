@@ -157,7 +157,8 @@ full 256-event window (`scripts/hook_latency.sh`).
   proxies and are labelled as such.
 * Shell effect classification is pattern-based. Unknown commands count as possible
   mutations when they succeed, which favors missing a loop over a false alarm.
-* Prompts mentioning "again/repeat/retry/poll/watch/N times" relax repetition detection
+* Prompts mentioning "again/repeat/retry/poll/watch/N times" (Turkish too: "tekrar",
+  "N kez/kere/defa", "geçene kadar", "izle"…) relax repetition detection
   for that turn: up to N identical attempts per operation when a count is stated,
   otherwise up to 10. Beyond that, detection and blocking apply as usual.
 * State is JSON; the full-window hook latency (~23 ms) is the main optimization target.

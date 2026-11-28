@@ -2,6 +2,8 @@
 
 ## 0.1.1 — 2026-11-28
 
+- Turkish repetition requests are recognized ("tekrar dene", "5 kez çalıştır",
+  "geçene kadar", "izle"), including the requested count.
 - A repetition request in the user prompt no longer disables repetition detection for the
   whole turn. It covers the stated number of identical attempts per operation ("run it 5
   times"), or 10 if no count is stated ("fix it and retry"); after that, detection and the
