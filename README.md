@@ -1,77 +1,109 @@
-# LOOPFIX
+<p align="center">
+  <img src="docs/img/hero.svg" alt="LOOPFIX — detect the loop, preserve the progress, recover intelligently" width="960">
+</p>
 
-**Loop Detection & Recovery Engine for AI coding agents.**
-*Detect the loop. Preserve the progress. Recover intelligently.*
+<p align="center">
+  <a href="https://github.com/kaandgnsh/loopfix/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/kaandgnsh/loopfix/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="Version 0.2.0" src="https://img.shields.io/badge/version-0.2.0-e8a33d">
+  <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-1.89%2B-555">
+  <img alt="License MIT" src="https://img.shields.io/badge/license-MIT-555">
+</p>
 
-LOOPFIX watches an agent's tool calls through the platform's official hook
-interface, tells **unproductive repetition** apart from **legitimate iteration**
-using observable evidence (workspace changes, error fingerprints, check results),
-and intervenes proportionally: from silent recording, to advisory feedback, to a
-bounded circuit breaker that blocks an unchanged retry *before* it runs, but only
-where the platform supports it.
+AI coding agents get stuck: the same failing command again and again, the same file
+edited back and forth, a Stop hook that never lets go. **LOOPFIX** watches the agent's
+tool calls through Claude Code's official hooks, tells **unproductive repetition** apart
+from **legitimate iteration** (TDD, refactors, polling, retries you asked for), and steps
+in proportionally: a note, a nudge, and only then a bounded block of an unchanged retry
+*before* it runs.
 
-It is deterministic, local-only, written in Rust, and needs no LLM or network access.
+<p align="center">
+  <img src="docs/img/demo.svg" alt="Demo: an agent retries a failing npm test; LOOPFIX nudges after three identical failures, blocks the fifth identical attempt before it runs; the agent installs the missing module and the tests pass" width="960">
+</p>
 
-> **Status: early (v0.2.0).** Claude Code is the first and only agent integration.
-> It has been verified in live, authenticated Claude Code 2.1.332 sessions: hooks fire,
-> events are normalized, and a retry blocked by the circuit breaker is honored by the
-> agent (`scripts/live_claude_test.sh`, `scripts/live_loop_test.sh`). Every benchmark
-> number below still comes from **synthetic** traces.
+- **19 detectors**, from plain retries to edit thrashing, stop-hook loops and compaction loops.
+- **Progress-aware.** A run that fails *differently* is progress, not a loop.
+- **Respects you.** "Run it 5 times" means 5 runs are fine, in English or Turkish.
+- **Local and deterministic.** Rust, no LLM, no network; commands and errors are stored as fingerprints with redacted previews.
+- **Fail-open.** Bad input or an internal error produces no output: it never breaks the agent.
+- **Try before installing.** `loopfix audit` replays your past sessions, read-only.
 
-## What it distinguishes
+> **Status: early (v0.2.0).** Claude Code is the only agent integration so far. Verified in
+> live Claude Code 2.1.332 sessions (`scripts/live_claude_test.sh`, `scripts/live_loop_test.sh`):
+> hooks fire, events are normalized, and a blocked retry is honored by the agent.
 
-| Situation | LOOPFIX |
-|---|---|
-| `npm test` fails 5× with the same error, nothing changed | flags **exact repetition**; nudges at 3, blocks the 5th attempt |
-| `npm test` fails, edit, fails differently, edit, passes | nothing (each run is in a new workspace epoch, errors change) |
-| `pytest` / `python -m pytest -q` / `… \| tail` failing identically | flags **semantic repetition** |
-| 4 different commands fail with the same `No module named requests` | flags **repeated failure** (shared root cause) |
-| Same assertion after 4 different edits | flags **error-fix-error** cycle |
-| `gh run view` every 30 s, identical output | nothing (polling) |
-| User says "run it 5 times to check flakiness" | nothing for those 5 runs (user-requested repetition); a 6th identical retry is treated normally |
-| User says "fix the build and retry", agent reruns the unchanged build 14× | first 10 attempts tolerated, then flagged and blocked |
-| File re-read after context compaction | nothing; re-reads *without* compaction → **context degradation** hint |
-| Agent stops while the last test run failed | **premature completion** advisory (user-visible) |
-| `parser.py` changed 6× (edits and `sed -i`) while the same test keeps failing | **edit thrashing**; shell writes count as edits |
-| A Stop hook keeps re-prompting, the agent answers 4× without using a tool | **stop loop** advisory to the user (never blocked) |
-| Context compacted 3× while the same checks keep failing | **compaction loop**: split the task |
-| `gh run view` returns `queued` 22× in a row | **stale polling** (a few identical polls stay silent) |
-| 9 different commands fail in a row | **failure streak**: diagnose the environment first |
-
-All 19 detectors (A–S) are listed in [docs/detection](docs/detection/README.md).
+**Contents:** [Quick start](#quick-start) · [What it catches](#what-it-catches) ·
+[Compared with other loop detectors](#compared-with-other-loop-detectors) ·
+[How it works](#how-it-works) · [Interventions](#interventions-claude-code) ·
+[Evaluation](#evaluation) · [Feature status](#feature-status) ·
+[Known limitations](#known-limitations) · [Documentation](#documentation)
 
 ## Quick start
 
 ```bash
-cargo build --release
-./target/release/loopfix install claude-code          # user scope (~/.claude/settings.json); backs up the file
-./target/release/loopfix doctor                       # checks config, storage, hooks, engine round-trip
-# …use Claude Code as usual…
-loopfix status                                        # latest session
-loopfix report                                        # findings with evidence, recommendations, interventions
-loopfix uninstall claude-code                         # removes only LOOPFIX's entries
+cargo install --path crates/loopfix-cli   # puts `loopfix` on your PATH
+loopfix audit                             # what it would have caught in the last 7 days (read-only)
+loopfix install claude-code               # add the hooks; settings.json is backed up first
+loopfix doctor                            # config, storage, hooks, engine round-trip
 ```
 
-No hook needed to see what it would have caught: `loopfix audit` replays your past
-Claude Code transcripts (`~/.claude/projects`) through every detector, read-only.
+Then use Claude Code as usual. While it works:
 
 ```bash
-loopfix audit                        # last 7 days, newest 200 sessions
-loopfix audit --days 30 --verbose    # with the operations behind each finding
+loopfix status                       # latest session at a glance
+loopfix report                       # findings with evidence, recommendations, interventions
+loopfix uninstall claude-code        # removes only LOOPFIX's entries
+```
+
+**Audit past sessions** (no hook needed):
+
+```bash
+loopfix audit --days 30 --verbose    # the operations behind each finding
 loopfix audit ./logs --fail-on 2     # CI gate: exit 3 if any finding reaches level 2
 ```
 
-Status line: `loopfix statusline` prints one colored line (`⟲ loop A×4 exact repetition`)
-while a loop is open and nothing otherwise. Use it as, or inside, the
+**Status line:** `loopfix statusline` prints `⟲ loop A×4 exact repetition` while a loop is
+open and nothing otherwise. Use it as, or inside, Claude Code's
 [`statusLine`](https://code.claude.com/docs/en/statusline) command.
 
-Try it offline on the bundled synthetic traces:
+**Offline playground** on the bundled synthetic traces:
 
 ```bash
 loopfix replay fixtures/loops/exact_retry_failure.jsonl --verbose
 loopfix replay fixtures/legitimate-iterations/tdd_iteration.jsonl     # → "No loop findings."
 loopfix benchmark                                                     # all profiles, all fixtures
 ```
+
+## What it catches
+
+| Group | Detectors |
+|---|---|
+| Repetition | **A** exact retry · **B** same command in another form · **C** different commands, same root error · **E** cycles · **K** same error after several fixes · **S** long failure streak |
+| Editing | **M** reverting to an earlier version · **O** edit thrashing (shell writes count) |
+| Agent flow | **F** planning without doing · **G** research recursion · **I** subagent recursion · **J** re-reading unchanged files · **N** "done" while a check fails · **P** stop-hook re-prompt loop · **Q** compaction loop |
+| Waiting and budget | **D** no progress · **L** call budget · **R** polling that never changes |
+
+Thresholds and exact rules: [docs/detection](docs/detection/README.md).
+
+### Loop or legitimate?
+
+| Situation | LOOPFIX |
+|---|---|
+| `npm test` fails 5× with the same error, nothing changed | **exact repetition**: nudge at 3, the 5th attempt is blocked |
+| `npm test` fails, edit, fails differently, edit, passes | nothing: each run is in a new workspace epoch and the error changes |
+| `pytest` / `python -m pytest -q` / `… \| tail` failing identically | **semantic repetition** |
+| 4 different commands fail with the same `No module named requests` | **repeated failure** (shared root cause) |
+| Same assertion after 4 different edits | **error-fix-error** cycle |
+| `parser.py` changed 6× (edits and `sed -i`) while the same test keeps failing | **edit thrashing** |
+| A planned refactor: 8 edits to one file, one failing run, then green | nothing |
+| `gh run view` every 30 s, a few identical results | nothing (polling) |
+| `gh run view` returns `queued` 22× in a row | **stale polling** |
+| "run it 5 times to check flakiness" | nothing for those 5 runs; a 6th identical retry is treated normally |
+| "fix the build and retry", the unchanged build reruns 14× | first 10 attempts tolerated, then flagged and blocked |
+| A Stop hook re-prompts, the agent answers 4× without using a tool | **stop loop**: the user is told, the stop is never blocked |
+| Context compacted 3× while the same checks keep failing | **compaction loop**: split the task |
+| File re-read after a context compaction | nothing; re-reads *without* compaction → **context degradation** hint |
+| 9 different commands fail in a row | **failure streak**: check the environment first |
+| Agent stops while the last test run failed | **premature completion** advisory |
 
 ## Compared with other loop detectors
 
@@ -113,14 +145,16 @@ experimental function hooks.
 
 ## How it works
 
+```mermaid
+flowchart LR
+  H["Claude Code hook<br/>(stdin JSON)"] --> A["adapter<br/>validate · normalize<br/>fingerprint · redact"]
+  A --> E["engine<br/>session state · epochs<br/>progress ledger"]
+  E --> D["detectors A–S<br/>findings + evidence"]
+  D --> P["policy<br/>levels 0–6 · budgets<br/>circuit breaker"]
+  P --> R["response<br/>(or nothing)"]
 ```
-Claude Code hook (stdin JSON)
-  → adapter: validate, normalize, fingerprint, redact      (raw payload never reaches detectors)
-  → engine: bounded session state (file-locked), workspace epochs, progress ledger
-  → detectors A–S → findings with confidence + evidence
-  → policy: level 0–6, budgets, circuit breaker
-  → adapter renders the documented response (or prints nothing)
-```
+
+The raw payload never reaches the detectors; only normalized events do.
 
 * **Workspace epochs.** Any successful file write or edit, any environment-changing
   command, and any new user prompt starts a new epoch. Repetition is only counted
@@ -155,6 +189,9 @@ never as "prevented" unless the platform enforced it.
 
 ## Feature status
 
+<details>
+<summary>Implemented, experimental and planned parts</summary>
+
 | Area | Status |
 |---|---|
 | Normalized event schema v1, validation, dedup, fingerprints, redaction | IMPLEMENTED · TESTED |
@@ -174,7 +211,9 @@ never as "prevented" unless the platform enforced it.
 | Codex CLI adapter | PLANNED (official hooks exist; payload not yet verified) |
 | Token/cost accounting | PARTIAL: tool time and provider-reported subagent tokens only; no estimates |
 | TUI / web dashboard, SQLite storage, TS/Python SDKs | PLANNED |
-| macOS / Windows | UNTESTED (Linux only so far) |
+| macOS / Windows | CI green (unit, fixtures, CLI); live hooks tested on Linux only |
+
+</details>
 
 ## Evaluation
 

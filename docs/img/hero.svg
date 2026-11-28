@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="220" viewBox="0 0 960 220" role="img" aria-label="LOOPFIX — detect the loop, preserve the progress, recover intelligently">
+  <rect x="0.5" y="0.5" width="959" height="219" rx="16" fill="#15171c" stroke="#2b2f38"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 108.6 135.7 A 40 40 0 1 1 108.6 84.3" stroke="#8b919d" stroke-opacity="0.55" stroke-width="9"/>
+    <path d="M 108.6 84.3 Q 136.0 98.0 154.0 108.0" stroke="#e8a33d" stroke-width="9"/>
+    <path d="M 141.0 99.0 L 154.0 108.0 L 140.0 114.0" stroke="#e8a33d" stroke-width="8"/>
+  </g>
+  <text x="196" y="104" font-family="Inter,system-ui,-apple-system,'Segoe UI',sans-serif" font-size="54" font-weight="600" fill="#d8dbe2" letter-spacing="1">LOOPFIX</text>
+  <text x="198" y="140" font-family="Inter,system-ui,-apple-system,'Segoe UI',sans-serif" font-size="20" fill="#8b919d">Detect the loop. Preserve the progress. Recover intelligently.</text>
+  <text x="198" y="178" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="14" fill="#8b919d"><tspan fill="#e8a33d">19</tspan> detectors  ·  Claude Code hooks  ·  local, deterministic, no LLM  ·  Rust</text>
+</svg>
