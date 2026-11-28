@@ -123,9 +123,16 @@ static ERROR_CLASSES: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
             ),
         ),
         (
+            // The agent's own permission system refused the tool call (not an OS error).
+            "tool_denied",
+            re(
+                r"(?i)requires approval|was denied by|doesn't want to proceed|tool use was rejected|permission for this action was denied|auto mode classifier|permission to use \S+ (?:has been|was) denied",
+            ),
+        ),
+        (
             "permission_denied",
             re(
-                r"(?i)permission denied|EACCES|EPERM|operation not permitted|access denied|requires approval|was denied by|not allowed",
+                r"(?i)permission denied|EACCES|EPERM|operation not permitted|access denied|not allowed",
             ),
         ),
         (
@@ -538,6 +545,12 @@ mod tests {
         assert_eq!(
             classify_error("Permission denied (publickey)"),
             "permission_denied"
+        );
+        assert_eq!(
+            classify_error(
+                "Permission for this action was denied by the Claude Code auto mode classifier."
+            ),
+            "tool_denied"
         );
         assert_eq!(
             classify_error("FAILED tests/test_a.py::test_x - AssertionError"),

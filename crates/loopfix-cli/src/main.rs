@@ -163,6 +163,27 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Audit past Claude Code sessions from their transcripts with every detector; no hook needed.
+    Audit {
+        /// Transcript files or directories (default: ~/.claude/projects).
+        paths: Vec<PathBuf>,
+        /// Only transcripts modified in the last N days.
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        /// At most this many sessions, newest first.
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        json: bool,
+        /// Exit 3 if any finding reaches this level (1 advisory, 2 nudge, 3 strategy reset): a CI gate.
+        #[arg(long)]
+        fail_on: Option<u8>,
+        /// Also print the operations behind each finding.
+        #[arg(long)]
+        verbose: bool,
+    },
     /// Delete sessions older than N days (default: configured retention).
     Purge {
         #[arg(long)]
@@ -430,6 +451,15 @@ fn run(cli: Cli) -> R {
             profiles,
             json,
         } => benchmark_cmd(&fixtures, labels, &profiles, json),
+        Cmd::Audit {
+            paths,
+            days,
+            limit,
+            profile,
+            json,
+            fail_on,
+            verbose,
+        } => audit_cmd(paths, days, limit, profile, json, fail_on, verbose),
         Cmd::Purge { older_than_days } => {
             let days = older_than_days
                 .unwrap_or_else(|| LoadedConfig::load(None).config.privacy.retention_days);
@@ -610,6 +640,152 @@ fn replay_cmd(
         }
     }
     Ok(if fail && total_findings > 0 { 3 } else { 0 })
+}
+
+fn collect_transcripts(dir: &Path, out: &mut Vec<(PathBuf, SystemTime)>, depth: u32) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(md) = e.metadata() else { continue };
+        if md.is_dir() {
+            // Subagent transcripts are separate sessions of their own; depth bounds symlink games.
+            if depth < 4 {
+                collect_transcripts(&p, out, depth + 1);
+            }
+        } else if p.extension().is_some_and(|x| x == "jsonl") {
+            if let Ok(m) = md.modified() {
+                out.push((p, m));
+            }
+        }
+    }
+}
+
+fn audit_cmd(
+    paths: Vec<PathBuf>,
+    days: u32,
+    limit: usize,
+    profile: Option<String>,
+    json_out: bool,
+    fail_on: Option<u8>,
+    verbose: bool,
+) -> R {
+    let roots = if paths.is_empty() {
+        let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+        vec![PathBuf::from(home).join(".claude/projects")]
+    } else {
+        paths
+    };
+    let cutoff = SystemTime::now() - std::time::Duration::from_secs(u64::from(days) * 86_400);
+    let mut files = Vec::new();
+    for r in &roots {
+        if r.is_dir() {
+            collect_transcripts(r, &mut files, 0);
+        } else if let Ok(m) = std::fs::metadata(r).and_then(|m| m.modified()) {
+            files.push((r.clone(), m));
+        }
+    }
+    files.retain(|(_, m)| *m >= cutoff);
+    files.sort_by(|a, b| b.1.cmp(&a.1));
+    files.truncate(limit);
+
+    let mut loaded = LoadedConfig::load(None);
+    if let Some(p) = profile {
+        loaded.profile = Profile::by_name(&p).ok_or_else(|| format!("unknown profile `{p}`"))?;
+    }
+    let engine = Engine::new(loaded);
+    let mut rows = Vec::new();
+    let mut per_detector: std::collections::BTreeMap<char, (String, usize)> = Default::default();
+    let mut worst = 0u8;
+    for (path, _) in &files {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let (sid, hooks) = loopfix_core::transcript::to_hook_lines(&content);
+        if hooks.len() < 2 {
+            continue;
+        }
+        let lines: String = hooks.iter().map(|h| h.to_string() + "\n").collect();
+        let r = replay::replay(&engine, AdapterKind::ClaudeCode, &lines);
+        let Some(st) = r.sessions.into_values().next() else {
+            continue;
+        };
+        let findings: Vec<_> = st.findings.iter().filter(|f| f.level >= 1).collect();
+        for f in &findings {
+            let e = per_detector
+                .entry(f.detector.code())
+                .or_insert((f.detector.name(), 0));
+            e.1 += 1;
+            worst = worst.max(f.level);
+        }
+        rows.push(json!({
+            "file": path, "session_id": sid,
+            "project": path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()),
+            "tool_calls": st.stats.tool_calls, "failures": st.stats.failures,
+            "findings": findings.iter().map(|f| json!({
+                "detector": f.detector.name(), "code": f.detector.code().to_string(), "level": f.level,
+                "confidence": f.confidence, "count": f.count, "summary": f.summary,
+                "evidence": f.evidence.iter().filter_map(|s| st.window.iter().find(|e| e.seq == *s))
+                    .map(|e| format!("#{} {:?} {}", e.seq, e.status, e.label())).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        }));
+    }
+    let flagged = rows
+        .iter()
+        .filter(|r| r["findings"].as_array().is_some_and(|a| !a.is_empty()))
+        .count();
+    if json_out {
+        print_json(
+            &json!({"sessions": rows, "flagged_sessions": flagged, "by_detector": per_detector.iter()
+            .map(|(c, (n, k))| json!({"code": c.to_string(), "detector": n, "findings": k})).collect::<Vec<_>>()}),
+        );
+    } else {
+        println!(
+            "LOOPFIX audit — {} session(s) from the last {days} day(s); {flagged} with findings.\n",
+            rows.len()
+        );
+        for r in rows
+            .iter()
+            .filter(|r| r["findings"].as_array().is_some_and(|a| !a.is_empty()))
+        {
+            let sid = r["session_id"].as_str().unwrap_or("?");
+            println!(
+                "{}  {}  {} calls, {} failed",
+                &sid[..sid.len().min(8)],
+                r["project"].as_str().unwrap_or(""),
+                r["tool_calls"],
+                r["failures"]
+            );
+            for f in r["findings"].as_array().into_iter().flatten() {
+                println!(
+                    "    [{}] L{} {:.2}  {}",
+                    f["code"].as_str().unwrap_or("?"),
+                    f["level"],
+                    f["confidence"].as_f64().unwrap_or(0.0),
+                    loopfix_core::text::preview(f["summary"].as_str().unwrap_or(""), 160)
+                );
+                if verbose {
+                    for e in f["evidence"].as_array().into_iter().flatten() {
+                        println!(
+                            "        {}",
+                            loopfix_core::text::preview(e.as_str().unwrap_or(""), 150)
+                        );
+                    }
+                }
+            }
+        }
+        if !per_detector.is_empty() {
+            println!("\nBy detector:");
+            for (c, (n, k)) in &per_detector {
+                println!("  [{c}] {n:<22} {k}");
+            }
+        }
+    }
+    Ok(match fail_on {
+        Some(l) if worst >= l && l > 0 => 3,
+        _ => 0,
+    })
 }
 
 fn benchmark_cmd(fixtures: &Path, labels: Option<PathBuf>, profiles: &str, json_out: bool) -> R {

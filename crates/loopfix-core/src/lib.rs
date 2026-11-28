@@ -17,5 +17,6 @@ pub mod report;
 pub mod state;
 pub mod store;
 pub mod text;
+pub mod transcript;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

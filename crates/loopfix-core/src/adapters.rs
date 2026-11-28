@@ -388,7 +388,21 @@ pub fn set_failure(ev: &mut Event, err: &str) {
     ev.status = ExecStatus::Failure;
     ev.exit_code = text::parse_exit_code(err);
     ev.error_class = Some(text::classify_error(err).to_string());
-    ev.error_fp = Some(text::error_fingerprint(err));
+    let class = text::classify_error(err);
+    ev.error_fp = Some(
+        if class == "tool_denied" || text::error_signature(err).is_empty() {
+            // A bare "Exit code N" (grep with no match, kill of a missing pid) or a permission-system
+            // refusal says nothing about a shared cause; scope it to the operation so unrelated
+            // commands never share a "root error". Repeating the same call is still detected.
+            text::hash(&[
+                "err-bare",
+                &format!("{:?}", ev.exit_code),
+                ev.op_fp.as_deref().unwrap_or(""),
+            ])
+        } else {
+            text::error_fingerprint(err)
+        },
+    );
 }
 
 fn event_id(raw: &Value, session: &str, hook: &str) -> String {
@@ -672,6 +686,17 @@ mod tests {
         let a = claude_code::normalize(&e1, 0).unwrap();
         let b = claude_code::normalize(&e2, 0).unwrap();
         assert_eq!(a.inverse_fp, b.content_fp);
+    }
+
+    #[test]
+    fn bare_exit_codes_do_not_share_a_root_error() {
+        let f = |cmd: &str| {
+            let raw = json!({"session_id":"s","cwd":"/p","hook_event_name":"PostToolUseFailure","tool_name":"Bash",
+                "tool_input":{"command":cmd},"error":"Exit code 1"});
+            claude_code::normalize(&raw, 0).unwrap().error_fp
+        };
+        assert_ne!(f("grep -r foo src"), f("pkill -f bar"));
+        assert_eq!(f("grep -r foo src"), f("grep -r foo src"));
     }
 
     #[test]

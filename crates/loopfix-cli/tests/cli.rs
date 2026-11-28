@@ -405,3 +405,48 @@ fn replay_fail_on_findings_exit_code() {
         .unwrap();
     assert_eq!(legit.status.code(), Some(0));
 }
+
+#[test]
+fn audit_reads_claude_transcripts_without_hooks() {
+    let home = tmpdir("audit");
+    let proj = home.join(".claude/projects/-work-demo");
+    std::fs::create_dir_all(&proj).unwrap();
+    let mut lines = vec![
+        json!({"type":"user","sessionId":"aud1","cwd":"/work/demo","timestamp":"2026-11-28T10:00:00.000Z",
+        "message":{"role":"user","content":"make the build pass"}}),
+    ];
+    for i in 0..5 {
+        let id = format!("t{i}");
+        lines.push(json!({"type":"assistant","sessionId":"aud1","cwd":"/work/demo","timestamp":format!("2026-11-28T10:00:{:02}.000Z", 2 * i + 1),
+            "message":{"id":format!("m{i}"),"stop_reason":"tool_use","content":[{"type":"tool_use","id":id,"name":"Bash","input":{"command":"make"}}]}}));
+        lines.push(json!({"type":"user","sessionId":"aud1","cwd":"/work/demo","timestamp":format!("2026-11-28T10:00:{:02}.000Z", 2 * i + 2),
+            "message":{"content":[{"type":"tool_result","tool_use_id":id,"is_error":true,"content":"Exit code 2\nmake: *** [all] Error 1"}]}}));
+    }
+    let body: String = lines.iter().map(|l| l.to_string() + "\n").collect();
+    std::fs::write(proj.join("aud1.jsonl"), body).unwrap();
+
+    let out = cmd(&home).args(["audit", "--json"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["flagged_sessions"], 1);
+    let codes: Vec<&str> = v["sessions"][0]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["code"].as_str().unwrap())
+        .collect();
+    assert!(codes.contains(&"A"), "findings: {codes:?}");
+    // CI gate
+    let gate = cmd(&home)
+        .args(["audit", "--fail-on", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(gate.status.code(), Some(3));
+    // Nothing is recorded: audit is read-only.
+    assert!(!home.join("data/sessions").exists());
+    let _ = std::fs::remove_dir_all(&home);
+}

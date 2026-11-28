@@ -625,12 +625,16 @@ fn planning_paralysis(ctx: &Ctx, e: &Event) -> Option<Finding> {
     if e.category != Some(OpCategory::Plan) || ctx.cfg.task_mode == "planning" {
         return None;
     }
-    let streak: Vec<&Event> = ctx
+    let mut streak: Vec<&Event> = ctx
         .st
         .tool_events()
         .rev()
         .take_while(|x| x.category == Some(OpCategory::Plan))
         .collect();
+    // Writing out a plan item by item (TaskCreate ×N) is one planning act, not N revisions.
+    streak.dedup_by(|a, b| {
+        a.tool_name == b.tool_name && a.tool_name.as_deref().is_some_and(|n| n.contains("Create"))
+    });
     if streak.len() < ctx.p.planning_streak as usize {
         return None;
     }

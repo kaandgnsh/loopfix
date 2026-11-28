@@ -3,6 +3,10 @@
 
 pub fn suggestions(error_class: Option<&str>) -> Vec<String> {
     let v: &[&str] = match error_class.unwrap_or("unknown") {
+        "tool_denied" => &[
+            "The user's permission settings refused this call. Do not retry it or look for a workaround.",
+            "Explain what you were trying to do and let the user decide.",
+        ],
         "permission_denied" => &[
             "Do not retry the same action: the permission decision will not change on its own.",
             "Ask the user whether this action is wanted, or choose an approach that does not need the denied permission.",
