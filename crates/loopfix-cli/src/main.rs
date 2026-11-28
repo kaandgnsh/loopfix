@@ -184,6 +184,15 @@ enum Cmd {
         #[arg(long)]
         verbose: bool,
     },
+    /// One-line loop indicator for the Claude Code status line (reads its JSON on stdin).
+    Statusline {
+        /// Print "loop: ok" when nothing is open (default: print nothing).
+        #[arg(long)]
+        always: bool,
+        /// Plain text, no ANSI colors.
+        #[arg(long)]
+        no_color: bool,
+    },
     /// Delete sessions older than N days (default: configured retention).
     Purge {
         #[arg(long)]
@@ -460,6 +469,12 @@ fn run(cli: Cli) -> R {
             fail_on,
             verbose,
         } => audit_cmd(paths, days, limit, profile, json, fail_on, verbose),
+        Cmd::Statusline { always, no_color } => {
+            if let Some(line) = statusline(always, !no_color) {
+                println!("{line}");
+            }
+            Ok(0)
+        }
         Cmd::Purge { older_than_days } => {
             let days = older_than_days
                 .unwrap_or_else(|| LoadedConfig::load(None).config.privacy.retention_days);
@@ -467,6 +482,65 @@ fn run(cli: Cli) -> R {
             println!("Removed {n} session(s) older than {days} day(s).");
             Ok(0)
         }
+    }
+}
+
+// ---------------------------------------------------------------- statusline
+
+/// Findings only count as "open" while they are recent: within the last N events.
+const STATUS_RECENT_EVENTS: u64 = 40;
+
+/// Never fails: a broken status line would be worse than an empty one.
+fn statusline(always: bool, color: bool) -> Option<String> {
+    let mut buf = Vec::new();
+    std::io::stdin()
+        .take(1024 * 1024)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let v: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+    let st =
+        Store::resolve()
+            .ok()
+            .and_then(|s| match v.get("session_id").and_then(Value::as_str) {
+                Some(id) => s.load(id),
+                None => None,
+            });
+    let open = st.as_ref().and_then(|st| {
+        st.findings
+            .iter()
+            .filter(|f| f.level >= 1 && st.seq.saturating_sub(f.last_seq) <= STATUS_RECENT_EVENTS)
+            .max_by(|a, b| a.level.cmp(&b.level).then(a.last_seq.cmp(&b.last_seq)))
+    });
+    let paint = |code: &str, s: String| {
+        if color {
+            format!("\x1b[{code}m{s}\x1b[0m")
+        } else {
+            s
+        }
+    };
+    match open {
+        Some(f) => {
+            let blocked = st.as_ref().is_some_and(|s| s.stats.denials > 0) && f.level >= 3;
+            let text = format!(
+                "⟲ loop {}×{} {}{}",
+                f.detector.code(),
+                f.count,
+                f.detector.name().replace('_', " "),
+                if blocked { " · blocking" } else { "" }
+            );
+            Some(paint(
+                if f.level >= 3 {
+                    "31"
+                } else if f.level == 2 {
+                    "33"
+                } else {
+                    "2"
+                },
+                text,
+            ))
+        }
+        None if always => Some(paint("2", "⟲ loop: ok".into())),
+        None => None,
     }
 }
 

@@ -450,3 +450,39 @@ fn audit_reads_claude_transcripts_without_hooks() {
     assert!(!home.join("data/sessions").exists());
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn statusline_shows_open_loop_and_stays_quiet_otherwise() {
+    let home = tmpdir("statusline");
+    let status = |input: &str, extra: &[&str]| {
+        let mut args = vec!["statusline", "--no-color"];
+        args.extend_from_slice(extra);
+        let mut child = cmd(&home)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let sl = json!({"session_id": "sl1", "model": {"display_name": "x"}}).to_string();
+    assert_eq!(status(&sl, &[]), "");
+    assert_eq!(status(&sl, &["--always"]).trim(), "⟲ loop: ok");
+    assert_eq!(status("not json", &[]), "");
+    for i in 0..4 {
+        let p = json!({"session_id":"sl1","cwd":"/w","hook_event_name":"PostToolUseFailure","tool_name":"Bash",
+            "tool_input":{"command":"make"},"tool_use_id":format!("t{i}"),"error":"Exit code 2\nmake: *** [all] Error 1"});
+        hook(&home, &p.to_string());
+    }
+    let line = status(&sl, &[]);
+    assert!(line.starts_with("⟲ loop A×"), "got {line:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
