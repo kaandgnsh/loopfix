@@ -1,0 +1,6 @@
+{
+  "name": "loopfix",
+  "version": "0.1.0",
+  "description": "Detects unproductive agent loops and intervenes proportionally. EXPERIMENTAL packaging: requires `loopfix` on PATH.",
+  "license": "MIT"
+}

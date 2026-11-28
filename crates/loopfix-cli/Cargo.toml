@@ -1,0 +1,17 @@
+[package]
+name = "loopfix-cli"
+description = "LOOPFIX command-line interface and agent hook entry point"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "loopfix"
+path = "src/main.rs"
+
+[dependencies]
+loopfix-core = { path = "../loopfix-core" }
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true

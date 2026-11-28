@@ -1,0 +1,21 @@
+[workspace]
+members = ["crates/loopfix-core", "crates/loopfix-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.1"
+edition = "2021"
+license = "MIT"
+rust-version = "1.89"
+repository = "https://github.com/kaandgnsh/loopfix"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+regex = "1"
+clap = { version = "4", features = ["derive"] }
+
+[profile.release]
+lto = "thin"
+strip = true
