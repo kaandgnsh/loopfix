@@ -22,6 +22,16 @@ pub struct Profile {
     pub tool_switch_min: u32,
     pub oscillation_min: u32,
     pub resource_calls_budget: u32,
+    /// O: mutations of one file since the last observed progress, with failing checks between.
+    pub edit_thrash_min: u32,
+    /// P: consecutive Stops with no tool use in between (stop-hook re-prompt / monologue loop).
+    pub stop_loop_min: u32,
+    /// Q: context compactions since the last observed progress.
+    pub compaction_loop_min: u32,
+    /// R: identical polling results since the last progress signal.
+    pub stale_poll_min: u32,
+    /// S: consecutive failed tool calls across at least two different operations.
+    pub failure_streak_min: u32,
     /// Confidence at which an advisory nudge is sent to the agent (level 2).
     pub nudge_confidence: f32,
     /// Confidence at which a strategy reset is recommended (level 3).
@@ -63,6 +73,11 @@ impl Profile {
             tool_switch_min: 3,
             oscillation_min: 2,
             resource_calls_budget: 80,
+            edit_thrash_min: 5,
+            stop_loop_min: 3,
+            compaction_loop_min: 3,
+            stale_poll_min: 20,
+            failure_streak_min: 8,
             nudge_confidence: 0.7,
             reset_confidence: 0.85,
             allow_blocking: true,
@@ -92,6 +107,11 @@ impl Profile {
             tool_switch_min: 4,
             oscillation_min: 3,
             resource_calls_budget: 150,
+            edit_thrash_min: 7,
+            stop_loop_min: 4,
+            compaction_loop_min: 4,
+            stale_poll_min: 30,
+            failure_streak_min: 12,
             nudge_confidence: 0.8,
             reset_confidence: 0.92,
             allow_blocking: false,
@@ -119,6 +139,11 @@ impl Profile {
             tool_switch_min: 3,
             oscillation_min: 2,
             resource_calls_budget: 50,
+            edit_thrash_min: 4,
+            stop_loop_min: 3,
+            compaction_loop_min: 2,
+            stale_poll_min: 12,
+            failure_streak_min: 6,
             nudge_confidence: 0.6,
             reset_confidence: 0.8,
             allow_blocking: true,

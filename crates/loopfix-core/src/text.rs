@@ -286,6 +286,9 @@ pub struct ShellAnalysis {
     pub semantic: String,
     pub kind: ShellKind,
     pub polling: bool,
+    /// Files the command writes directly: `>`/`>>` redirects, `tee`, `sed -i`, `perl -i`
+    /// (agents use these to bypass edit tools). Quotes stripped, as written (may be relative).
+    pub write_targets: Vec<String>,
 }
 
 static CD_PREFIX: LazyLock<Regex> = LazyLock::new(|| re(r#"^cd\s+("[^"]+"|'[^']+'|\S+)\s*&&\s*"#));
@@ -344,6 +347,44 @@ static POLLING: LazyLock<Regex> = LazyLock::new(|| {
 });
 static REDIRECT: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|[^0-9&>])>{1,2}\s*([^\s&|;]+)"));
 static SEGMENT_SPLIT: LazyLock<Regex> = LazyLock::new(|| re(r"\s*(?:&&|\|\||;|\|)\s*"));
+static TEE: LazyLock<Regex> =
+    LazyLock::new(|| re(r#"^tee(?:\s+-a|\s+--append)?\s+("[^"]+"|'[^']+'|[^\s-]\S*)"#));
+static IN_PLACE: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r#"^(?:sed\s+(?:-[A-Za-z]*i[A-Za-z]*\S*|--in-place\S*)|perl\s+-[A-Za-z]*i[A-Za-z]*\S*)\s.*?("[^"]+"|'[^']+'|\S+)$"#,
+    )
+});
+
+fn unquote(s: &str) -> String {
+    s.trim_matches(|c| c == '"' || c == '\'').to_string()
+}
+
+/// Files a shell command writes directly (see [`ShellAnalysis::write_targets`]). At most 8.
+fn shell_write_targets(canonical: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    // Heredoc bodies are not part of the command line we analyse.
+    let line = canonical.split("<<").next().unwrap_or(canonical);
+    for c in REDIRECT.captures_iter(line) {
+        let t = unquote(&c[1]);
+        if t != "/dev/null" && !t.starts_with('&') && !t.starts_with("/dev/") {
+            out.push(t);
+        }
+    }
+    for seg in SEGMENT_SPLIT.split(line) {
+        let seg = seg.trim();
+        for r in [&*TEE, &*IN_PLACE] {
+            if let Some(c) = r.captures(seg) {
+                let t = unquote(&c[1]);
+                if !t.starts_with("/dev/") {
+                    out.push(t);
+                }
+            }
+        }
+    }
+    out.dedup();
+    out.truncate(8);
+    out
+}
 
 fn strip_noise_flags(cmd: &str) -> String {
     let toks: Vec<&str> = cmd.split(' ').collect();
@@ -416,18 +457,41 @@ pub fn analyze_shell(cmd: &str) -> ShellAnalysis {
         ShellKind::Read
     };
     let polling = POLLING.is_match(&canonical);
+    let write_targets = shell_write_targets(&canonical);
+    let kind = if write_targets.is_empty() {
+        kind
+    } else {
+        ShellKind::Mutate
+    };
     ShellAnalysis {
         cd_target,
         canonical,
         semantic,
         kind,
         polling,
+        write_targets,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_write_targets_cover_common_bypasses() {
+        let w = |c: &str| analyze_shell(c).write_targets;
+        assert_eq!(w("cat > src/app.py <<'EOF'"), ["src/app.py"]);
+        assert_eq!(w("echo x >> 'notes.md'"), ["notes.md"]);
+        assert_eq!(w("sed -i 's/a/b/' src/lib.rs"), ["src/lib.rs"]);
+        assert_eq!(w("sed -i.bak -e 's/a/b/' x.txt"), ["x.txt"]);
+        assert_eq!(w("perl -pi -e 's/a/b/' y.pl"), ["y.pl"]);
+        assert_eq!(w("make 2>&1 | tee build.log"), ["build.log"]);
+        assert!(w("cargo test > /dev/null 2>&1").is_empty());
+        assert!(w("sed -n '1,5p' a.txt").is_empty());
+        // `>` inside a heredoc body is code, not a redirect
+        assert_eq!(w("cat > a.py <<'EOF' if x > limit: print(y) EOF"), ["a.py"]);
+        assert_eq!(analyze_shell("sed -i 's/a/b/' f").kind, ShellKind::Mutate);
+    }
 
     #[test]
     fn repetition_count_is_parsed_and_clamped() {

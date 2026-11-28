@@ -199,6 +199,20 @@ pub fn apply_tool_input(ev: &mut Event, kind: ToolKind, tool: &str, input: &Valu
             ev.normalized_operation = Some(preview(&a.semantic, PREVIEW_LEN));
             ev.shell_kind = Some(a.kind);
             ev.polling = a.polling;
+            // A shell write (redirect, tee, sed -i) is a file mutation of its first target.
+            if let Some(w) = a.write_targets.first() {
+                let abs = if w.starts_with('/') {
+                    w.clone()
+                } else {
+                    format!(
+                        "{}/{}",
+                        eff_cwd.trim_end_matches('/'),
+                        w.trim_start_matches("./")
+                    )
+                };
+                // Same convention as Edit/Write targets: relative to the session cwd.
+                ev.target_path = Some(rel_path(&abs, cwd.as_deref()));
+            }
         }
         ToolKind::Read => {
             let p = path_of(&["file_path", "filePath", "path"]);
@@ -658,6 +672,21 @@ mod tests {
         let a = claude_code::normalize(&e1, 0).unwrap();
         let b = claude_code::normalize(&e2, 0).unwrap();
         assert_eq!(a.inverse_fp, b.content_fp);
+    }
+
+    #[test]
+    fn shell_write_targets_match_edit_paths() {
+        let sh = json!({"session_id":"s","cwd":"/p","hook_event_name":"PostToolUse","tool_name":"Bash",
+            "tool_input":{"command":"cd src && sed -i 's/a/b/' a.rs"},"tool_response":{}});
+        let ev = claude_code::normalize(&sh, 0).unwrap();
+        assert_eq!(ev.target_path.as_deref(), Some("src/a.rs"));
+        assert_eq!(ev.shell_kind, Some(ShellKind::Mutate));
+        let ed = json!({"session_id":"s","cwd":"/p","hook_event_name":"PostToolUse","tool_name":"Edit",
+            "tool_input":{"file_path":"/p/src/a.rs","old_string":"A","new_string":"B"},"tool_response":{}});
+        assert_eq!(
+            claude_code::normalize(&ed, 0).unwrap().target_path,
+            ev.target_path
+        );
     }
 
     #[test]

@@ -324,6 +324,84 @@ def _(t):
         t.bash("make", ok=False, error="Exit code 2\nmake: *** [Makefile:4: all] Error 1")
 
 
+@fixture("loops/edit_thrashing.jsonl", "loop", ["edit_thrashing"],
+         "parser.py changed 6 times (4 edits, 2 sed -i shell writes) while pytest keeps failing, alternating between two assertions.")
+def _(t):
+    t.start(); t.prompt("make the parser tests pass")
+    for i in range(6):
+        if i % 3 == 2:
+            t.bash(f"sed -i 's/limit = {i}/limit = {i + 1}/' src/parser.py")
+        else:
+            t.edit("src/parser.py", f"limit = {i}", f"limit = {i + 1}")
+        t.bash("pytest tests/test_parser.py", ok=False,
+               error=f"Exit code 1\nFAILED tests/test_parser.py::test_case_{i % 2} - AssertionError: expected {i % 2 * 7} got {i % 2 * 7 + 1}")
+
+
+@fixture("loops/stop_loop.jsonl", "loop", ["stop_loop"],
+         "A Stop hook keeps re-prompting; the agent answers 4 times in a row without using any tool.")
+def _(t):
+    t.start(); t.prompt("finish the release checklist")
+    t.bash("git status", stdout="nothing to commit")
+    t.stop(active=False)
+    for _ in range(3):
+        t.stop(active=True)
+
+
+@fixture("loops/compaction_loop.jsonl", "loop", ["compaction_loop"],
+         "Context compacted 3 times while the same failing test is investigated with reads and edits; nothing passes.")
+def _(t):
+    t.start(); t.prompt("fix the flaky integration test")
+    for i in range(3):
+        t.read(f"src/mod_{i}.py", f"def f{i}(): pass\n" * 40)
+        t.edit(f"src/mod_{i}.py", f"def f{i}(): pass", f"def f{i}(): return {i}")
+        t.bash("pytest tests/test_integration.py", ok=False,
+               error=f"Exit code 1\nFAILED tests/test_integration.py::test_flow - TimeoutError: step {i} took too long")
+        t.compact()
+
+
+@fixture("loops/stale_polling.jsonl", "loop", ["stale_polling"],
+         "Waiting on a stuck deploy: `gh run view` returns the same 'queued' status 22 times over ~11 minutes.")
+def _(t):
+    t.start(); t.prompt("deploy and tell me when it is live")
+    for _ in range(22):
+        t.bash("gh run view 4411 --json status", stdout='{"status":"queued"}', gap_ms=30_000)
+
+
+@fixture("loops/failure_streak.jsonl", "loop", ["failure_streak"],
+         "9 different commands fail in a row (broken virtualenv) without a single success.")
+def _(t):
+    t.start(); t.prompt("set up the project and run it")
+    cmds = ["python app.py", "python3 app.py", "pip install -r requirements.txt", "pip3 install flask",
+            "python -m flask run", "./venv/bin/python app.py", "source venv/bin/activate", "flask run", "poetry run app"]
+    for i, c in enumerate(cmds):
+        t.bash(c, ok=False, error=f"Exit code 127\nbash: line 1: {c.split()[0]}: failure {i}")
+
+
+@fixture("legitimate-iterations/refactor_many_edits.jsonl", "legitimate", [],
+         "Planned refactor: 8 edits to one file (one via sed -i), one failing test run in between, then tests pass.")
+def _(t):
+    t.start(); t.prompt("rename the Config fields to snake_case")
+    for i in range(4):
+        t.edit("src/config.py", f"fieldName{i}", f"field_name_{i}")
+    t.bash("pytest -q", ok=False, error="Exit code 1\nFAILED tests/test_config.py::test_load - KeyError: 'fieldName4'")
+    for i in range(4, 7):
+        t.edit("src/config.py", f"fieldName{i}", f"field_name_{i}")
+    t.bash("sed -i 's/fieldName7/field_name_7/' src/config.py")
+    t.bash("pytest -q", stdout="12 passed")
+    t.stop()
+
+
+@fixture("legitimate-iterations/stop_hook_followup.jsonl", "legitimate", [],
+         "A Stop hook asks for one more check; the agent runs it and stops normally.")
+def _(t):
+    t.start(); t.prompt("update the changelog")
+    t.edit("CHANGELOG.md", "## Unreleased", "## Unreleased\n- fix parser")
+    t.stop(active=False)
+    t.stop(active=True)
+    t.bash("git diff --stat", stdout=" CHANGELOG.md | 1 +")
+    t.stop(active=True)
+
+
 @fixture("legitimate-iterations/batch_processing.jsonl", "legitimate", [],
          "Same script applied to 12 different files.")
 def _(t):

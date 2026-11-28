@@ -42,6 +42,11 @@ pub enum Detector {
     ResourceExhaustion,
     OscillatingEdits,
     PrematureCompletion,
+    EditThrashing,
+    StopLoop,
+    CompactionLoop,
+    StalePolling,
+    FailureStreak,
 }
 
 impl Detector {
@@ -62,6 +67,11 @@ impl Detector {
             ResourceExhaustion => 'L',
             OscillatingEdits => 'M',
             PrematureCompletion => 'N',
+            EditThrashing => 'O',
+            StopLoop => 'P',
+            CompactionLoop => 'Q',
+            StalePolling => 'R',
+            FailureStreak => 'S',
         }
     }
     pub fn name(self) -> String {
@@ -87,6 +97,11 @@ impl Detector {
             ResourceExhaustion,
             OscillatingEdits,
             PrematureCompletion,
+            EditThrashing,
+            StopLoop,
+            CompactionLoop,
+            StalePolling,
+            FailureStreak,
         ]
     }
 }
@@ -270,6 +285,9 @@ pub struct SessionState {
     /// Identical attempts per operation allowed in that turn before normal detection resumes.
     #[serde(default = "default_repeat_budget")]
     pub repeat_budget: u32,
+    /// Sequence numbers of recent context compactions (bounded), for detector Q.
+    #[serde(default)]
+    pub compactions: VecDeque<u64>,
     pub ended: bool,
 }
 
@@ -384,6 +402,19 @@ impl SessionState {
                 }
                 None => break,
             }
+        }
+    }
+
+    /// A shell command wrote `path` (content unknown): later reads of it are fresh.
+    pub fn note_shell_write(&mut self, path: &str, seq: u64) {
+        self.last_write_seq.insert(path.to_string(), seq);
+        evict_lowest(&mut self.last_write_seq, FILE_CAP, |v| *v);
+    }
+
+    pub fn note_compaction(&mut self, seq: u64) {
+        self.compactions.push_back(seq);
+        while self.compactions.len() > 16 {
+            self.compactions.pop_front();
         }
     }
 

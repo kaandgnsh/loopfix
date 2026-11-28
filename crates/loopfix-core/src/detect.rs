@@ -739,6 +739,240 @@ pub fn premature_completion(ctx: &Ctx, _stop: &Event) -> Option<Finding> {
     }))
 }
 
+// ------------------------------------------------------------ O edit thrashing
+/// A successful change to a file through an edit tool or a shell write (redirect, tee, sed -i).
+fn is_file_mutation(x: &Event) -> bool {
+    x.status == ExecStatus::Success
+        && x.target_path.is_some()
+        && (x.category.is_some_and(OpCategory::is_mutation)
+            || x.shell_kind == Some(ShellKind::Mutate))
+}
+
+fn edit_thrashing(ctx: &Ctx, e: &Event) -> Option<Finding> {
+    if !is_file_mutation(e) {
+        return None;
+    }
+    let path = e.target_path.as_ref()?;
+    let since = ctx.st.progress.last_observed_seq;
+    let muts: Vec<&Event> = ctx
+        .st
+        .tool_events()
+        .filter(|x| x.seq > since && is_file_mutation(x) && x.target_path.as_ref() == Some(path))
+        .collect();
+    if muts.len() < ctx.p.edit_thrash_min as usize {
+        return None;
+    }
+    // Refinement while checks improve is normal; thrashing means the checks keep failing.
+    let first = muts[0].seq;
+    let failures: Vec<&str> = ctx
+        .st
+        .tool_events()
+        .filter(|x| {
+            x.seq > first
+                && x.shell_kind == Some(ShellKind::Verify)
+                && x.status == ExecStatus::Failure
+        })
+        .map(|x| x.error_fp.as_deref().unwrap_or(""))
+        .collect();
+    let failed_checks = failures.len();
+    // Each run failing differently is TDD-style progress; thrashing means a failure recurs.
+    let distinct: BTreeSet<&str> = failures.iter().copied().collect();
+    if failed_checks < 2 || distinct.len() == failed_checks {
+        return None;
+    }
+    let via_shell = muts
+        .iter()
+        .filter(|x| x.category == Some(OpCategory::Shell))
+        .count();
+    let mut recs = vec![
+        "Stop editing this file for a moment. Re-read the latest failing check output and state which line of it the next change will fix.".into(),
+        "If several attempts have not moved the failure, the cause is probably outside this file.".into(),
+    ];
+    if via_shell > 0 {
+        recs.push(format!("{via_shell} of these changes were made through shell writes (redirect, tee, sed -i); prefer the edit tool so each change is visible and reviewable."));
+    }
+    Some(build(ctx, F {
+        det: Detector::EditThrashing,
+        key: format!("O:{path}:{since}"),
+        conf: ramp(muts.len(), ctx.p.edit_thrash_min, 0.72, 0.06),
+        count: muts.len(),
+        ev: evidence(muts.iter().map(|x| x.seq)),
+        summary: format!(
+            "Edit thrashing: {} was changed {} times while checks kept failing ({failed_checks} failed check runs) and nothing observably improved.",
+            code(path),
+            muts.len()
+        ),
+        recs,
+        fp: vec!["Large intended rewrites of one file look similar; this only fires while verification keeps failing.".into()],
+        subject: None,
+    }))
+}
+
+// ------------------------------------------------------------ R stale polling
+fn stale_polling(ctx: &Ctx, e: &Event) -> Option<Finding> {
+    if !e.polling {
+        return None;
+    }
+    let op = e.op_fp.as_ref()?;
+    let sig = e.outcome_sig();
+    let since = ctx.st.progress.last_any();
+    let same: Vec<&Event> = ctx
+        .st
+        .tool_events()
+        .filter(|x| x.seq > since && x.polling && x.op_fp.as_ref() == Some(op))
+        .rev()
+        .take_while(|x| x.outcome_sig() == sig)
+        .collect();
+    let n = same.len();
+    if n < ctx.p.stale_poll_min as usize {
+        return None;
+    }
+    let first = same
+        .last()
+        .map(|x| x.timestamp_ms)
+        .unwrap_or(e.timestamp_ms);
+    let mins = (e.timestamp_ms - first).max(0) / 60_000;
+    Some(build(ctx, F {
+        det: Detector::StalePolling,
+        key: format!("R:{op}:{since}"),
+        conf: ramp(n, ctx.p.stale_poll_min, 0.6, 0.02),
+        count: n,
+        ev: evidence(same.iter().rev().map(|x| x.seq)),
+        summary: format!(
+            "Stale polling: {} returned the same result {n} times in a row (over ~{mins} min).",
+            code(&label(e))
+        ),
+        recs: vec![
+            "Check whether the thing being waited for is actually running (logs, status of the job), instead of polling the same view again.".into(),
+            "Poll less often, or wait for a completion signal with a timeout.".into(),
+        ],
+        fp: vec!["Long CI jobs or deploys can legitimately report the same status for a while.".into()],
+        subject: None,
+    }))
+}
+
+// ------------------------------------------------------------ S failure streak
+fn failure_streak(ctx: &Ctx, e: &Event) -> Option<Finding> {
+    if e.status != ExecStatus::Failure {
+        return None;
+    }
+    let streak: Vec<&Event> = ctx
+        .st
+        .tool_events()
+        .rev()
+        .take_while(|x| x.status == ExecStatus::Failure)
+        .collect();
+    let n = streak.len();
+    if n < ctx.p.failure_streak_min as usize {
+        return None;
+    }
+    // A single repeated operation is detector A's job.
+    let ops: BTreeSet<&str> = streak.iter().filter_map(|x| x.args_fp.as_deref()).collect();
+    if ops.len() < 2 {
+        return None;
+    }
+    let start = streak.last().map(|x| x.seq).unwrap_or(e.seq);
+    Some(build(ctx, F {
+        det: Detector::FailureStreak,
+        key: format!("S:{start}"),
+        conf: ramp(n, ctx.p.failure_streak_min, 0.68, 0.04),
+        count: n,
+        ev: evidence(streak.iter().rev().map(|x| x.seq)),
+        summary: format!(
+            "Failure streak: the last {n} tool calls all failed ({} different operations), with no success in between.",
+            ops.len()
+        ),
+        recs: vec![
+            "Pause and diagnose the environment first (working directory, dependencies, permissions, paths): many different calls failing usually share one cause.".into(),
+            "Run one minimal command that should certainly succeed to re-establish a known-good state.".into(),
+        ],
+        fp: vec!["Exploring which of several candidate commands exists can produce a run of expected failures.".into()],
+        subject: None,
+    }))
+}
+
+// ------------------------------------------------------------ P stop loop
+/// Consecutive Stops with no tool use between them: a Stop hook (or goal) keeps
+/// re-prompting and the agent keeps answering without acting.
+pub fn stop_loop(ctx: &Ctx, stop: &Event) -> Option<Finding> {
+    let mut stops: Vec<u64> = Vec::new();
+    for x in ctx.st.window.iter().rev() {
+        match x.event_type {
+            EventType::Stop => stops.push(x.seq),
+            EventType::PreToolUse
+            | EventType::PostToolUse
+            | EventType::PostToolUseFailure
+            | EventType::UserPrompt
+            | EventType::SubagentStart
+            | EventType::SubagentStop => break,
+            _ => {}
+        }
+    }
+    let n = stops.len();
+    if n < ctx.p.stop_loop_min as usize {
+        return None;
+    }
+    let hook = stop.stop_hook_active == Some(true);
+    let first = stops.last().copied().unwrap_or(stop.seq);
+    Some(build(ctx, F {
+        det: Detector::StopLoop,
+        key: format!("P:{first}"),
+        conf: ramp(n, ctx.p.stop_loop_min, 0.75, 0.08),
+        count: n,
+        ev: evidence(stops.iter().rev().copied()),
+        summary: format!(
+            "Stop loop: the agent ended its turn {n} times in a row without using any tool{}.",
+            if hook { ", each time continued by a Stop hook" } else { "" }
+        ),
+        recs: vec![
+            "A Stop hook or an active goal is probably asking for something the agent cannot do without new input. Check the hook's condition or clear the goal.".into(),
+            "Give the agent the missing information, or end the session.".into(),
+        ],
+        fp: vec!["Short clarifying exchanges driven by a hook can look the same.".into()],
+        subject: None,
+    }))
+}
+
+// ------------------------------------------------------------ Q compaction loop
+/// Repeated context compactions without observed progress: the task no longer fits the context.
+pub fn compaction_loop(ctx: &Ctx) -> Option<Finding> {
+    let since = ctx.st.progress.last_observed_seq;
+    let c: Vec<u64> = ctx
+        .st
+        .compactions
+        .iter()
+        .copied()
+        .filter(|s| *s > since)
+        .collect();
+    if c.len() < ctx.p.compaction_loop_min as usize {
+        return None;
+    }
+    // Stuck, not just long: a check kept failing after the first of these compactions.
+    let failing_after = ctx.st.tool_events().any(|x| {
+        x.seq > c[0] && x.shell_kind == Some(ShellKind::Verify) && x.status == ExecStatus::Failure
+    });
+    if !failing_after {
+        return None;
+    }
+    Some(build(ctx, F {
+        det: Detector::CompactionLoop,
+        key: format!("Q:{since}"),
+        conf: ramp(c.len(), ctx.p.compaction_loop_min, 0.65, 0.08),
+        count: c.len(),
+        ev: evidence(c.iter().copied()),
+        summary: format!(
+            "Compaction loop: the context was compacted {} times since the last observed progress while checks kept failing.",
+            c.len()
+        ),
+        recs: vec![
+            "Split the task: finish and verify one part, then start a fresh session for the next.".into(),
+            "Write the current plan and findings to a file so they survive compaction instead of being rediscovered.".into(),
+        ],
+        fp: vec!["Very long, productive sessions also compact; this only counts compactions with no observed progress between them.".into()],
+        subject: None,
+    }))
+}
+
 /// Run all per-tool-result detectors for the newest completed tool event.
 pub fn on_tool_result(ctx: &Ctx, e: &Event) -> Vec<Finding> {
     if is_exempt(e, ctx.cfg, ctx.exempt) {
@@ -767,6 +1001,9 @@ pub fn on_tool_result(ctx: &Ctx, e: &Event) -> Vec<Finding> {
         context_degradation(ctx, e),
         delegation_recursion(ctx, e),
         planning_paralysis(ctx, e),
+        edit_thrashing(ctx, e),
+        stale_polling(ctx, e),
+        failure_streak(ctx, e),
     ]
     .into_iter()
     .flatten()

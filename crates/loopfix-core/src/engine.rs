@@ -86,7 +86,18 @@ impl Engine {
             }
             EventType::PreCompact => {
                 st.context_epoch += 1;
+                st.note_compaction(ev.seq);
                 st.push_window(ev);
+                let cands: Vec<Finding> = {
+                    let ctx = Ctx {
+                        st,
+                        p: &self.loaded.profile,
+                        cfg: &self.loaded.config,
+                        exempt: &self.exempt,
+                    };
+                    detect::compaction_loop(&ctx).into_iter().collect()
+                };
+                self.apply_findings(st, cands, &mut out);
             }
             EventType::SessionEnd => {
                 st.ended = true;
@@ -394,6 +405,11 @@ impl Engine {
                     st.note_write(path, cfp, seq);
                 }
             }
+            if ev.category == Some(OpCategory::Shell) && ev.shell_kind == Some(ShellKind::Mutate) {
+                if let Some(path) = &ev.target_path {
+                    st.note_shell_write(path, seq);
+                }
+            }
             let info = ev
                 .category
                 .is_some_and(|c| c.is_research() || c == OpCategory::FileRead)
@@ -419,15 +435,43 @@ impl Engine {
     fn stop(&self, st: &mut SessionState, ev: Event, out: &mut Outcome) {
         let active = ev.stop_hook_active == Some(true);
         st.push_window(ev.clone());
-        let cand = {
+        let (cand, looped) = {
             let ctx = Ctx {
                 st,
                 p: &self.loaded.profile,
                 cfg: &self.loaded.config,
                 exempt: &self.exempt,
             };
-            detect::premature_completion(&ctx, &ev)
+            (
+                detect::premature_completion(&ctx, &ev),
+                detect::stop_loop(&ctx, &ev),
+            )
         };
+        if let Some(mut f) = looped {
+            // Never block a looping stop (that would feed the loop): tell the user once.
+            f.level = 1;
+            let (is_new, _) = st.upsert_finding(f.clone());
+            if is_new {
+                let message = format!("LOOPFIX: {} {}", f.summary, f.recommendations[0]);
+                st.stats.stop_advisories += 1;
+                out.findings.push(f.clone());
+                out.actions.push(Action {
+                    kind: ActionKind::StopAdvisory,
+                    level: 1,
+                    message: message.clone(),
+                    finding_key: Some(f.key.clone()),
+                });
+                st.add_intervention(Intervention {
+                    seq: ev.seq,
+                    level: 1,
+                    kind: ActionKind::StopAdvisory,
+                    status: InterventionStatus::Emitted,
+                    finding_key: Some(f.key),
+                    tool_call_id: None,
+                    message,
+                });
+            }
+        }
         let Some(mut f) = cand else { return };
         st.progress.unverified_claims += 1;
         let p = &self.loaded.profile;
@@ -490,6 +534,9 @@ impl Engine {
                 | Detector::ContextDegradation
                 | Detector::PlanningParalysis
                 | Detector::ResearchRecursion
+                | Detector::CompactionLoop
+                | Detector::StalePolling
+                | Detector::FailureStreak
         ) {
             lvl = lvl.min(2);
         }

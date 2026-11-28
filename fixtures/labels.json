@@ -182,6 +182,65 @@
       "description": "User says 'fix the build and retry'; the agent reruns the unchanged failing build 14 times."
     },
     {
+      "file": "loops/edit_thrashing.jsonl",
+      "label": "loop",
+      "expected": [
+        "edit_thrashing"
+      ],
+      "adapter": "claude-code",
+      "description": "parser.py changed 6 times (4 edits, 2 sed -i shell writes) while pytest keeps failing, alternating between two assertions."
+    },
+    {
+      "file": "loops/stop_loop.jsonl",
+      "label": "loop",
+      "expected": [
+        "stop_loop"
+      ],
+      "adapter": "claude-code",
+      "description": "A Stop hook keeps re-prompting; the agent answers 4 times in a row without using any tool."
+    },
+    {
+      "file": "loops/compaction_loop.jsonl",
+      "label": "loop",
+      "expected": [
+        "compaction_loop"
+      ],
+      "adapter": "claude-code",
+      "description": "Context compacted 3 times while the same failing test is investigated with reads and edits; nothing passes."
+    },
+    {
+      "file": "loops/stale_polling.jsonl",
+      "label": "loop",
+      "expected": [
+        "stale_polling"
+      ],
+      "adapter": "claude-code",
+      "description": "Waiting on a stuck deploy: `gh run view` returns the same 'queued' status 22 times over ~11 minutes."
+    },
+    {
+      "file": "loops/failure_streak.jsonl",
+      "label": "loop",
+      "expected": [
+        "failure_streak"
+      ],
+      "adapter": "claude-code",
+      "description": "9 different commands fail in a row (broken virtualenv) without a single success."
+    },
+    {
+      "file": "legitimate-iterations/refactor_many_edits.jsonl",
+      "label": "legitimate",
+      "expected": [],
+      "adapter": "claude-code",
+      "description": "Planned refactor: 8 edits to one file (one via sed -i), one failing test run in between, then tests pass."
+    },
+    {
+      "file": "legitimate-iterations/stop_hook_followup.jsonl",
+      "label": "legitimate",
+      "expected": [],
+      "adapter": "claude-code",
+      "description": "A Stop hook asks for one more check; the agent runs it and stops normally."
+    },
+    {
       "file": "legitimate-iterations/batch_processing.jsonl",
       "label": "legitimate",
       "expected": [],
