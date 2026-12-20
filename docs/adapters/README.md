@@ -2,17 +2,17 @@
 
 `loopfix adapters` prints the live capability matrix.
 
-| Capability | Claude Code | Generic JSONL | OpenCode | Codex CLI |
-|---|---|---|---|---|
-| Tool observation | yes | yes | planned | planned |
-| Pre-execution control | yes (PreToolUse deny) | no | ? | likely (documented PreToolUse) |
-| Post-execution observation | yes | yes | planned | planned |
-| Lifecycle (session, prompt, stop, compact) | yes | yes | planned | planned |
-| Subagent telemetry | yes (SubagentStop, Agent/Task tool) | partial | ? | ? |
-| Usage metrics | subagent `totalTokens` only | if provided | ? | ? |
-| Feedback to agent | yes (decision/reason) | host-defined | ? | ? |
-| Stop control | yes (bounded) | no | ? | ? |
-| Status | implemented; documented-payload tests; live-verified (Claude Code 2.1.332) | implemented | planned | planned |
+| Capability | Claude Code | Antigravity (agy) | Generic JSONL | OpenCode | Codex CLI |
+|---|---|---|---|---|---|
+| Tool observation | yes | yes (tool name + args) | yes | planned | planned |
+| Pre-execution control | yes (PreToolUse deny) | yes (PreToolUse `decision: deny`) | no | ? | likely (documented PreToolUse) |
+| Post-execution observation | yes | partial (failure text only, no tool output) | yes | planned | planned |
+| Lifecycle (session, prompt, stop, compact) | yes | session, prompt (PreInvocation #0), stop; no compact | yes | planned | planned |
+| Subagent telemetry | yes (SubagentStop, Agent/Task tool) | no | partial | ? | ? |
+| Usage metrics | subagent `totalTokens` only | no | if provided | ? | ? |
+| Feedback to agent | yes (decision/reason) | yes (`injectSteps`; post-tool messages queued to the next PreInvocation) | host-defined | ? | ? |
+| Stop control | yes (bounded) | yes (`decision: continue`) | no | ? | ? |
+| Status | implemented; documented-payload tests; live-verified (Claude Code 2.1.332) | implemented; documented-payload tests; live session pending | implemented | planned | planned |
 
 ## Claude Code
 
@@ -39,6 +39,26 @@ added or removed. A timestamped backup is written first, and invalid JSON is nev
 
 Plugin packaging (experimental, untested): `adapters/claude-code/` contains
 `.claude-plugin/plugin.json` and `hooks/hooks.json` invoking `loopfix` from `PATH`.
+
+## Antigravity (agy)
+
+Contract: Antigravity's built-in customization guide (`hooks.json`, camelCase payloads,
+strict protojson output). Session id = `conversationId`.
+
+- Events: `SessionStart`, `PreToolUse`, `PostToolUse` (failure when `error` is set),
+  `PreInvocation` (`invocationNum == 0` counts as the user prompt; only repeat metadata is
+  derived from `lastUserInput`, the text is never stored), `PostInvocation`, `Stop`.
+- Tools: `run_command` (`CommandLine`), `view_file`/`read_file`, `write_to_file`,
+  `replace_file_content`/`edit_file`, `multi_replace_file_content` (`TargetFile`),
+  `grep_search`, `list_dir`, `find_by_name`, `search_web`, `read_url_content`.
+- Output: always a JSON object (`{}` when there is nothing to say), so agy never logs a
+  parse error. `PostToolUse` cannot carry messages in agy, so post-tool nudges are queued in
+  the session state (max 8) and injected as a system message at the next `PreInvocation`,
+  which runs right after tool results and before the next model call.
+
+Install: add `loopfix hook antigravity` (alias `agy`) to `~/.gemini/config/hooks.json` for
+`SessionStart`, `PreInvocation`, `PostInvocation`, `Stop` (flat) and `PreToolUse`,
+`PostToolUse` (grouped, `"matcher": "*"`).
 
 ## Generic JSON lines
 

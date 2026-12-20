@@ -4,10 +4,13 @@
 //! 3 `replay --fail-on-findings` found findings · 4 `doctor` found problems.
 
 use clap::{Parser, Subcommand, ValueEnum};
-use loopfix_core::adapters::{self, claude_code};
+use loopfix_core::adapters::{self, antigravity, claude_code};
 use loopfix_core::engine::Engine;
+use loopfix_core::event::EventType;
 use loopfix_core::install;
-use loopfix_core::policy::{project_config_path, user_config_path, Config, LoadedConfig, Profile};
+use loopfix_core::policy::{
+    project_config_path, user_config_path, Action, ActionKind, Config, LoadedConfig, Profile,
+};
 use loopfix_core::replay::{self, AdapterKind, Labels};
 use loopfix_core::report;
 use loopfix_core::state::SessionState;
@@ -41,7 +44,10 @@ enum Scope {
 #[derive(Subcommand)]
 enum Cmd {
     /// Hook entry point: read one event from stdin, print the platform response. Never fails the agent.
-    Hook { adapter: String },
+    Hook {
+        /// Adapter: claude-code, antigravity (agy), generic
+        adapter: String,
+    },
     /// Replay a recorded JSON-lines trace through the engine (no persistence).
     Replay {
         file: PathBuf,
@@ -556,13 +562,20 @@ fn hook(adapter: &str) -> u8 {
             let _ = so.write_all(out.as_bytes());
             let _ = so.write_all(b"\n");
         }
+        Ok(Ok(None)) if adapter == "antigravity" || adapter == "agy" => println!("{{}}"),
         Ok(Ok(None)) => {}
         Ok(Err(e)) => {
+            if adapter == "antigravity" || adapter == "agy" {
+                println!("{{}}");
+            }
             if let Ok(s) = Store::resolve() {
                 s.log_error(&format!("hook {adapter}: {e}"));
             }
         }
         Err(_) => {
+            if adapter == "antigravity" || adapter == "agy" {
+                println!("{{}}");
+            }
             if let Ok(s) = Store::resolve() {
                 s.log_error(&format!("hook {adapter}: internal panic (fail-open)"));
             }
@@ -574,6 +587,7 @@ fn hook(adapter: &str) -> u8 {
 fn hook_inner(adapter: &str, started: Instant) -> Result<Option<String>, String> {
     let kind = match adapter {
         "claude-code" => AdapterKind::ClaudeCode,
+        "antigravity" | "agy" => AdapterKind::Antigravity,
         "generic" => AdapterKind::Generic,
         other => return Err(format!("unknown adapter `{other}`")),
     };
@@ -600,9 +614,34 @@ fn hook_inner(adapter: &str, started: Instant) -> Result<Option<String>, String>
     let store = store()?;
     let session = ev.session_id.clone();
     let et = ev.event_type;
+    let mut agy_pending: Vec<Action> = Vec::new();
     let (outcome, persisted) = store
         .with_session(&session, |st| {
             let o = engine.process(st, ev.clone());
+            // Antigravity PostToolUse output cannot carry a message to the agent: queue it
+            // and inject it on the next event whose output can (PreInvocation, SessionStart).
+            if kind == AdapterKind::Antigravity {
+                match et {
+                    EventType::PostToolUse | EventType::PostToolUseFailure => {
+                        for a in &o.actions {
+                            if matches!(
+                                a.kind,
+                                ActionKind::Nudge
+                                    | ActionKind::StrategyReset
+                                    | ActionKind::ContextRestore
+                                    | ActionKind::Advisory
+                                    | ActionKind::Escalate
+                            ) {
+                                st.agy_push(a.clone());
+                            }
+                        }
+                    }
+                    EventType::UserPrompt | EventType::Other | EventType::SessionStart => {
+                        agy_pending = st.agy_drain();
+                    }
+                    _ => {}
+                }
+            }
             let lat = started.elapsed().as_micros() as u64;
             st.stats.hook_latency_us.push_back(lat);
             while st.stats.hook_latency_us.len() > 64 {
@@ -629,6 +668,12 @@ fn hook_inner(adapter: &str, started: Instant) -> Result<Option<String>, String>
     }
     let resp = match kind {
         AdapterKind::ClaudeCode => claude_code::render(et, &outcome.actions),
+        AdapterKind::Antigravity => {
+            // Queued messages first (they are older), then this event's own actions.
+            let mut actions = agy_pending;
+            actions.extend(outcome.actions);
+            antigravity::render(et, &actions).or(Some(json!({})))
+        }
         _ => {
             if outcome.actions.is_empty() {
                 None

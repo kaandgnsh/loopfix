@@ -2,6 +2,7 @@
 //! and per-event work are O(1) in session length.
 
 use crate::event::*;
+use crate::policy::Action;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -24,6 +25,8 @@ const INTERVENTION_CAP: usize = 200;
 const BREAKER_CAP: usize = 256;
 const PENDING_CAP: usize = 128;
 const PROGRESS_CAP: usize = 50;
+/// Antigravity agent-message queue bound (oldest dropped beyond this).
+pub const AGY_PENDING_CAP: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -288,6 +291,11 @@ pub struct SessionState {
     /// Sequence numbers of recent context compactions (bounded), for detector Q.
     #[serde(default)]
     pub compactions: VecDeque<u64>,
+    /// Antigravity: agent-facing messages produced on PostToolUse(Failure), which cannot
+    /// carry them, queued for injection on the next event that can (PreInvocation,
+    /// SessionStart). Bounded to [`AGY_PENDING_CAP`]; oldest first.
+    #[serde(default)]
+    pub agy_pending: Vec<Action>,
     pub ended: bool,
 }
 
@@ -470,6 +478,20 @@ impl SessionState {
         evict_lowest(&mut self.pending, PENDING_CAP, |v| v.seq);
     }
 
+    /// Queue an Antigravity agent-facing message for the next injectable event;
+    /// bounded to [`AGY_PENDING_CAP`], dropping the oldest.
+    pub fn agy_push(&mut self, a: Action) {
+        self.agy_pending.push(a);
+        while self.agy_pending.len() > AGY_PENDING_CAP {
+            self.agy_pending.remove(0);
+        }
+    }
+
+    /// Take all queued Antigravity messages, oldest first, leaving the queue empty.
+    pub fn agy_drain(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.agy_pending)
+    }
+
     /// Tool calls since the last observed-or-estimated progress signal.
     pub fn calls_since_progress(&self) -> usize {
         let p = self.progress.last_any();
@@ -481,5 +503,50 @@ impl SessionState {
         let stats = self.stats.clone();
         *self = SessionState::new(&keep_id);
         self.stats = stats;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::ActionKind;
+
+    fn action(msg: &str) -> Action {
+        Action {
+            kind: ActionKind::Nudge,
+            level: 2,
+            message: msg.into(),
+            finding_key: None,
+        }
+    }
+
+    #[test]
+    fn old_state_json_without_agy_pending_deserializes() {
+        // Simulate a state file written before the field existed: serialize, drop the key.
+        let mut st = SessionState::new("s");
+        st.seq = 7;
+        st.agy_pending.push(action("queued"));
+        let mut v = serde_json::to_value(&st).unwrap();
+        v.as_object_mut().unwrap().remove("agy_pending");
+        let back: SessionState = serde_json::from_value(v).unwrap();
+        assert_eq!(back.seq, 7);
+        assert!(back.agy_pending.is_empty());
+    }
+
+    #[test]
+    fn agy_queue_is_bounded_and_drains() {
+        let mut st = SessionState::new("s");
+        for i in 0..(AGY_PENDING_CAP + 3) {
+            st.agy_push(action(&format!("m{i}")));
+        }
+        assert_eq!(st.agy_pending.len(), AGY_PENDING_CAP);
+        let drained = st.agy_drain();
+        assert_eq!(drained.len(), AGY_PENDING_CAP);
+        assert_eq!(drained[0].message, "m3"); // oldest kept, m0..m2 dropped
+        assert_eq!(
+            drained[AGY_PENDING_CAP - 1].message,
+            format!("m{}", AGY_PENDING_CAP + 2)
+        );
+        assert!(st.agy_pending.is_empty());
     }
 }

@@ -1,7 +1,7 @@
 //! Offline trace replay and the labeled-fixture benchmark harness.
 //! Replay uses exactly the same engine as live hooks, with in-memory state.
 
-use crate::adapters::{claude_code, generic};
+use crate::adapters::{antigravity, claude_code, generic};
 use crate::engine::{Engine, Outcome};
 use crate::event::Event;
 use crate::policy::{ActionKind, LoadedConfig, Profile};
@@ -16,6 +16,7 @@ use std::time::Instant;
 #[serde(rename_all = "kebab-case")]
 pub enum AdapterKind {
     ClaudeCode,
+    Antigravity,
     Generic,
     Normalized,
 }
@@ -24,6 +25,7 @@ impl AdapterKind {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "claude-code" | "claude" => Some(Self::ClaudeCode),
+            "antigravity" | "agy" => Some(Self::Antigravity),
             "generic" => Some(Self::Generic),
             "normalized" => Some(Self::Normalized),
             _ => None,
@@ -34,6 +36,7 @@ impl AdapterKind {
 pub fn normalize(adapter: AdapterKind, raw: &Value, now_ms: i64) -> Result<Event, String> {
     match adapter {
         AdapterKind::ClaudeCode => claude_code::normalize(raw, now_ms).map_err(|e| e.to_string()),
+        AdapterKind::Antigravity => antigravity::normalize(raw, now_ms).map_err(|e| e.to_string()),
         AdapterKind::Generic => generic::normalize(raw, now_ms).map_err(|e| e.to_string()),
         AdapterKind::Normalized => {
             let ev: Event = serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
@@ -112,6 +115,8 @@ pub fn replay(engine: &Engine, adapter: AdapterKind, content: &str) -> ReplayRes
         process_ns.push(start.elapsed().as_nanos());
         let response = if adapter == AdapterKind::ClaudeCode {
             claude_code::render(et, &outcome.actions)
+        } else if adapter == AdapterKind::Antigravity {
+            antigravity::render(et, &outcome.actions)
         } else {
             None
         };

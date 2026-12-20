@@ -205,6 +205,7 @@ never as "prevented" unless the platform enforced it.
 | Context checkpoint on `SessionStart(compact/resume)` | IMPLEMENTED · TESTED (unit/replay only) |
 | Claude Code adapter (hooks), install/uninstall into settings.json | IMPLEMENTED · TESTED against documented payloads; **live session: VERIFIED** (Claude Code 2.1.332) |
 | Claude Code plugin packaging (`adapters/claude-code`) | EXPERIMENTAL (untested) |
+| Antigravity (agy) adapter (`loopfix hook antigravity`), post-tool nudges queued to the next PreInvocation | IMPLEMENTED · TESTED against documented payloads; live session pending |
 | Generic JSON-lines adapter (observation-only) | IMPLEMENTED · TESTED (unit) |
 | CLI: hook, replay, audit, statusline, status, report, history, explain, checkpoint, watch, reset, doctor, install, uninstall, init, enable, disable, profile, config, adapters, benchmark, purge | IMPLEMENTED (`watch` untested) |
 | OpenCode adapter | PLANNED (API not yet verified) |

@@ -58,6 +58,21 @@ pub fn capabilities() -> Vec<Capabilities> {
             notes: "Command hooks (PreToolUse deny, PostToolUse/PostToolUseFailure decision=block feedback, Stop advisory). Token usage is not present in tool hook payloads.",
         },
         Capabilities {
+            adapter: "antigravity",
+            tool_observation: true,
+            pre_execution_control: true,
+            post_execution_observation: true,
+            lifecycle_events: true,
+            subagent_telemetry: false,
+            usage_metrics: false,
+            recommendations_to_agent: true,
+            action_blocking: true,
+            stop_control: true,
+            persistent_session_ids: true,
+            status: "implemented; payload contract tested; live-session test pending",
+            notes: "Antigravity hooks expose tool arguments, lifecycle events, and stop control; prompts are reduced to repetition metadata and tool output is unavailable.",
+        },
+        Capabilities {
             adapter: "generic",
             tool_observation: true,
             pre_execution_control: false,
@@ -133,15 +148,17 @@ pub enum ToolKind {
 
 pub fn tool_kind_for_name(name: &str) -> ToolKind {
     match name {
-        "Bash" | "PowerShell" | "bash" | "shell" => ToolKind::Shell,
-        "Read" | "read" => ToolKind::Read,
-        "Write" | "write" => ToolKind::Write,
-        "Edit" | "edit" => ToolKind::Edit,
-        "MultiEdit" => ToolKind::MultiEdit,
+        "Bash" | "PowerShell" | "bash" | "shell" | "run_command" => ToolKind::Shell,
+        "Read" | "read" | "view_file" | "read_file" => ToolKind::Read,
+        "Write" | "write" | "write_to_file" | "write_file" => ToolKind::Write,
+        "Edit" | "edit" | "replace_file_content" | "edit_file" => ToolKind::Edit,
+        "MultiEdit" | "multi_replace_file_content" => ToolKind::MultiEdit,
         "NotebookEdit" => ToolKind::NotebookEdit,
-        "Grep" | "Glob" | "grep" | "glob" | "LS" | "list" => ToolKind::Search,
+        "Grep" | "Glob" | "grep" | "glob" | "LS" | "list" | "grep_search" | "list_dir"
+        | "find_by_name" => ToolKind::Search,
         "WebSearch" | "websearch" => ToolKind::WebSearch,
-        "WebFetch" | "webfetch" => ToolKind::WebFetch,
+        "WebFetch" | "webfetch" | "read_url_content" => ToolKind::WebFetch,
+        "search_web" => ToolKind::WebSearch,
         "Task" | "Agent" | "task" => ToolKind::Delegate,
         "TodoWrite" | "TaskCreate" | "TaskUpdate" | "ExitPlanMode" | "EnterPlanMode"
         | "todowrite" => ToolKind::Plan,
@@ -177,7 +194,9 @@ pub fn apply_tool_input(ev: &mut Event, kind: ToolKind, tool: &str, input: &Valu
     };
     match kind {
         ToolKind::Shell => {
-            let cmd = s(input, "command").unwrap_or("");
+            let cmd = s(input, "command")
+                .or(s(input, "CommandLine"))
+                .unwrap_or("");
             let a = analyze_shell(cmd);
             let eff_cwd = match &a.cd_target {
                 Some(t) if t.starts_with('/') => t.clone(),
@@ -215,7 +234,13 @@ pub fn apply_tool_input(ev: &mut Event, kind: ToolKind, tool: &str, input: &Valu
             }
         }
         ToolKind::Read => {
-            let p = path_of(&["file_path", "filePath", "path"]);
+            let p = path_of(&[
+                "file_path",
+                "filePath",
+                "path",
+                "AbsolutePath",
+                "TargetFile",
+            ]);
             let off = input
                 .get("offset")
                 .map(|v| v.to_string())
@@ -231,7 +256,7 @@ pub fn apply_tool_input(ev: &mut Event, kind: ToolKind, tool: &str, input: &Valu
             ev.target_path = Some(p);
         }
         ToolKind::Write => {
-            let p = path_of(&["file_path", "filePath", "path"]);
+            let p = path_of(&["file_path", "filePath", "path", "TargetFile"]);
             let content = s(input, "content").unwrap_or("");
             let cfp = hash(&["content", content]);
             ev.category = Some(OpCategory::FileWrite);
@@ -242,7 +267,13 @@ pub fn apply_tool_input(ev: &mut Event, kind: ToolKind, tool: &str, input: &Valu
             ev.target_path = Some(p);
         }
         ToolKind::Edit | ToolKind::MultiEdit | ToolKind::NotebookEdit => {
-            let p = path_of(&["file_path", "filePath", "notebook_path", "path"]);
+            let p = path_of(&[
+                "file_path",
+                "filePath",
+                "notebook_path",
+                "path",
+                "TargetFile",
+            ]);
             let pairs: Vec<(String, String)> = if kind == ToolKind::MultiEdit {
                 input
                     .get("edits")
@@ -558,6 +589,199 @@ pub mod claude_code {
         } else {
             Some(Value::Object(out))
         }
+    }
+}
+
+// ---------------------------------------------------------------- Antigravity
+
+pub mod antigravity {
+    use super::*;
+
+    pub const PROVIDER: &str = "google";
+    pub const ADAPTER: &str = "antigravity";
+
+    pub fn normalize(raw: &Value, now_ms: i64) -> Result<Event, AdapterError> {
+        if !raw.is_object() {
+            return Err(AdapterError::NotAnObject);
+        }
+        let hook = s(raw, "hookEventName").ok_or(AdapterError::Missing("hookEventName"))?;
+        let session = s(raw, "conversationId").ok_or(AdapterError::Missing("conversationId"))?;
+        let et = match hook {
+            "SessionStart" => EventType::SessionStart,
+            "PreToolUse" => EventType::PreToolUse,
+            "PostToolUse" if s(raw, "error").is_some_and(|e| !e.is_empty()) => {
+                EventType::PostToolUseFailure
+            }
+            "PostToolUse" => EventType::PostToolUse,
+            "PreInvocation" if raw.get("invocationNum").and_then(Value::as_u64) == Some(0) => {
+                EventType::UserPrompt
+            }
+            "PreInvocation" | "PostInvocation" => EventType::Other,
+            "Stop" => EventType::Stop,
+            _ => EventType::Other,
+        };
+        let mut ev = Event::new(session, PROVIDER, ADAPTER, et);
+        ev.event_id = event_id(raw, session, hook);
+        ev.timestamp_ms = now_ms;
+        ev.cwd = s(raw, "cwd").map(str::to_string);
+        ev.source_ref = s(raw, "transcriptPath").map(|_| format!("antigravity:{hook}"));
+        if et == EventType::UserPrompt {
+            ev.detail = s(raw, "lastUserInput").and_then(repeat_detail);
+        }
+        if et == EventType::Stop {
+            ev.stop_hook_active = raw.get("continuationActive").and_then(Value::as_bool);
+        }
+        if let Some(call) = raw.get("toolCall") {
+            if let Some(tool) = s(call, "name") {
+                ev.tool_name = Some(tool.to_string());
+                ev.tool_call_id = s(call, "id").map(str::to_string);
+                let input = call.get("args").cloned().unwrap_or(Value::Null);
+                apply_tool_input(&mut ev, tool_kind_for_name(tool), tool, &input);
+            }
+        }
+        match et {
+            EventType::PreToolUse => ev.status = ExecStatus::Pending,
+            EventType::PostToolUse => ev.status = ExecStatus::Success,
+            EventType::PostToolUseFailure => set_failure(&mut ev, s(raw, "error").unwrap_or("")),
+            _ => {}
+        }
+        ev.validate().map_err(AdapterError::Invalid)?;
+        Ok(ev)
+    }
+
+    pub fn render(event_type: EventType, actions: &[Action]) -> Option<Value> {
+        let mut deny = None;
+        let mut stop = None;
+        let mut messages = Vec::new();
+        let mut errors = Vec::new();
+        for a in actions {
+            match a.kind {
+                ActionKind::Deny => deny = Some(a.message.as_str()),
+                ActionKind::StopBlock => stop = Some(a.message.as_str()),
+                ActionKind::Escalate => errors.push(a.message.as_str()),
+                ActionKind::Nudge
+                | ActionKind::StrategyReset
+                | ActionKind::ContextRestore
+                | ActionKind::Advisory => messages.push(a.message.as_str()),
+                ActionKind::StopAdvisory | ActionKind::Observe => {}
+            }
+        }
+        match event_type {
+            EventType::PreToolUse => {
+                deny.map(|m| json!({"decision":"deny","reason":m}))
+                    .or_else(|| {
+                        if messages.is_empty() {
+                            None
+                        } else {
+                            Some(json!({"decision":"allow","reason":messages.join("\n\n")}))
+                        }
+                    })
+            }
+            EventType::Stop => stop.map(|m| json!({"decision":"continue","reason":m})),
+            EventType::SessionStart | EventType::UserPrompt | EventType::Other => {
+                if !errors.is_empty() {
+                    Some(
+                        json!({"injectSteps":[{"errorMessage":{"userMessage":errors.join("\n\n")}}]}),
+                    )
+                } else if !messages.is_empty() {
+                    Some(
+                        json!({"injectSteps":[{"systemMessage":{"systemMessage":messages.join("\n\n")}}]}),
+                    )
+                } else {
+                    None
+                }
+            }
+            EventType::PostToolUse | EventType::PostToolUseFailure => None,
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod antigravity_tests {
+    use super::antigravity::{normalize, render};
+    use super::*;
+    fn action(kind: ActionKind, message: &str) -> Action {
+        Action {
+            kind,
+            level: 1,
+            message: message.into(),
+            finding_key: None,
+        }
+    }
+    #[test]
+    fn normalizes_contract_events_and_never_keeps_prompt() {
+        let base = json!({"conversationId":"c","cwd":"/w","hookEventName":"SessionStart"});
+        assert_eq!(
+            normalize(&base, 1).unwrap().event_type,
+            EventType::SessionStart
+        );
+        let pre = json!({"conversationId":"c","hookEventName":"PreToolUse","toolCall":{"id":"i","name":"run_command","args":{"CommandLine":"npm test","Cwd":"/w"}}});
+        let e = normalize(&pre, 2).unwrap();
+        assert_eq!(e.event_type, EventType::PreToolUse);
+        assert_eq!(e.category, Some(OpCategory::Shell));
+        let edit = json!({"conversationId":"c","cwd":"/w","hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"TargetFile":"/w/a.rs"}}});
+        assert_eq!(
+            normalize(&edit, 2).unwrap().target_path.as_deref(),
+            Some("a.rs")
+        );
+        let view = json!({"conversationId":"c","cwd":"/w","hookEventName":"PreToolUse","toolCall":{"name":"view_file","args":{"AbsolutePath":"/w/b"}}});
+        assert_eq!(
+            normalize(&view, 2).unwrap().category,
+            Some(OpCategory::FileRead)
+        );
+        let post = json!({"conversationId":"c","hookEventName":"PostToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"true"}}});
+        let e = normalize(&post, 2).unwrap();
+        assert_eq!(e.status, ExecStatus::Success);
+        assert!(e.output_fp.is_none());
+        let fail =
+            json!({"conversationId":"c","hookEventName":"PostToolUse","error":"exit status 1"});
+        assert_eq!(
+            normalize(&fail, 2).unwrap().event_type,
+            EventType::PostToolUseFailure
+        );
+        let prompt = json!({"conversationId":"c","hookEventName":"PreInvocation","invocationNum":0,"lastUserInput":"run this 3 times"});
+        let e = normalize(&prompt, 3).unwrap();
+        assert_eq!(e.event_type, EventType::UserPrompt);
+        assert_eq!(e.detail.as_deref(), Some("repeat_requested:3"));
+        assert!(!serde_json::to_string(&e).unwrap().contains("run this"));
+        let other =
+            json!({"conversationId":"c","hookEventName":"PostInvocation","invocationNum":1});
+        assert_eq!(normalize(&other, 4).unwrap().event_type, EventType::Other);
+        let stop = json!({"conversationId":"c","hookEventName":"Stop","continuationActive":true});
+        assert_eq!(normalize(&stop, 5).unwrap().stop_hook_active, Some(true));
+        assert!(normalize(&json!(null), 1).is_err());
+    }
+    #[test]
+    fn renders_only_contract_keys() {
+        assert_eq!(
+            render(
+                EventType::PreToolUse,
+                &[action(ActionKind::Deny, "blocked")]
+            )
+            .unwrap(),
+            json!({"decision":"deny","reason":"blocked"})
+        );
+        assert_eq!(
+            render(
+                EventType::UserPrompt,
+                &[
+                    action(ActionKind::Nudge, "one"),
+                    action(ActionKind::Advisory, "two")
+                ]
+            )
+            .unwrap(),
+            json!({"injectSteps":[{"systemMessage":{"systemMessage":"one\n\ntwo"}}]})
+        );
+        assert_eq!(
+            render(
+                EventType::Stop,
+                &[action(ActionKind::StopBlock, "continue")]
+            )
+            .unwrap(),
+            json!({"decision":"continue","reason":"continue"})
+        );
+        assert!(render(EventType::PostToolUse, &[action(ActionKind::Nudge, "x")]).is_none());
     }
 }
 
